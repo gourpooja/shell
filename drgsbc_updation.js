@@ -1228,8 +1228,9 @@ function esAddNewLineItem() {
     <td class="pd-cell"><input class="pd-inp" type="text" id="es_ni_name_${seq}" placeholder="Item name *" style="min-width:160px;"></td>
     <td class="pd-cell"><input class="pd-inp" type="text" id="es_ni_licode_${seq}" value="SW-${liCodePos}" placeholder="SW-${liCodePos}" style="width:80px;"></td>
     <td class="pd-cell"><input class="pd-inp" type="text" id="es_ni_unit_${seq}" list="unitOptions" placeholder="Unit" style="width:70px;"></td>
+    <td class="pd-cell"><input class="pd-inp" type="number" step="0.01" id="es_ni_qty_${seq}"  placeholder="0" style="width:80px;" data-es-new-calc="${seq}"></td>
     <td class="pd-cell"><input class="pd-inp" type="number" step="0.01" id="es_ni_base_${seq}" placeholder="0.00" style="width:90px;" data-es-new-calc="${seq}"></td>
-    <td class="pd-cell"><input class="pd-inp" type="number" step="0.01" id="es_ni_tax_${seq}"  placeholder="0.00" style="width:90px;" data-es-new-calc="${seq}"></td>
+    <td class="pd-cell"><input class="pd-inp" type="number" step="0.01" id="es_ni_tax_${seq}"  placeholder="18% GST" title="Fills as 18% of Base Price. Type to override; clear to go back to 18%." style="width:90px;" data-es-new-calc="${seq}"></td>
     <td class="pd-cell"><input class="pd-inp" type="number" id="es_ni_up_${seq}"    placeholder="0.00" style="width:80px;color:var(--accent-green);" readonly></td>
     <td class="pd-cell"><input class="pd-inp" type="number" id="es_ni_total_${seq}" placeholder="0.00" style="width:100px;color:var(--accent-cyan);font-weight:700;" readonly></td>
     <td class="pd-cell">
@@ -1261,9 +1262,14 @@ function esAddNewLineItem() {
 }
 document.getElementById('es_add_new_item_btn').addEventListener('click', esAddNewLineItem);
 
+const ES_GST_RATE = 0.18; // default tax on a new line item's base price
+
 function esCalcNew(seq) {
   const base = parseFloat(document.getElementById(`es_ni_base_${seq}`)?.value) || 0;
-  const tax = parseFloat(document.getElementById(`es_ni_tax_${seq}`)?.value) || 0;
+  const elTax = document.getElementById(`es_ni_tax_${seq}`);
+  // Follow 18% of Base Price until the person types their own tax value.
+  if (elTax && !elTax.dataset.manual) elTax.value = base ? (base * ES_GST_RATE).toFixed(2) : '';
+  const tax = parseFloat(elTax?.value) || 0;
   const qty = parseFloat(document.getElementById(`es_ni_qty_${seq}`)?.value) || 0;
   const up = base + tax;
   const total = qty * up;
@@ -1287,7 +1293,19 @@ document.getElementById('es_items_body').addEventListener('change', (e) => {
   }
 });
 document.getElementById('es_items_body').addEventListener('input', (e) => {
-  if (e.target.dataset.esNewCalc) esCalcNew(e.target.dataset.esNewCalc);
+  const seq = e.target.dataset.esNewCalc;
+  if (!seq) return;
+  // A typed tax value (including 0) sticks; an emptied box returns to auto.
+  if (e.target.id === `es_ni_tax_${seq}`) {
+    if (e.target.value === '') { delete e.target.dataset.manual; return; }
+    e.target.dataset.manual = '1';
+  }
+  esCalcNew(seq);
+});
+// Refill an emptied tax box with 18% once the person leaves it.
+document.getElementById('es_items_body').addEventListener('change', (e) => {
+  const seq = e.target.dataset.esNewCalc;
+  if (seq && e.target.id === `es_ni_tax_${seq}`) esCalcNew(seq);
 });
 document.getElementById('es_items_body').addEventListener('click', (e) => {
   const btn = e.target.closest('[data-es-action="remove-new"]');
