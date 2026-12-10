@@ -119,6 +119,27 @@ export function dbConfigParseText(text) {
   return result;
 }
 
+// Tables whose quantity column may be called `qty` or `quantity`.
+const QTY_TABLES = new Set(['sanction_line_item', 'sanction_sub_item']);
+
+// If PostgREST rejected a write because `qty` / `quantity` is not a column
+// (PGRST204), returns the same body using the other name. Otherwise null.
+function swapQtyColumn(path, body, errText) {
+  if (!body || !QTY_TABLES.has(path.split('?')[0])) return null;
+  let err;
+  try { err = JSON.parse(errText); } catch { return null; }
+  if (err?.code !== 'PGRST204') return null;
+  const missing = /the '(qty|quantity)' column/.exec(err.message || '')?.[1];
+  if (!missing) return null;
+  const other = missing === 'qty' ? 'quantity' : 'qty';
+  const rename = row => {
+    if (!(missing in row)) return row;
+    const { [missing]: value, ...rest } = row;
+    return { ...rest, [other]: value };
+  };
+  return Array.isArray(body) ? body.map(rename) : rename(body);
+}
+
 /**
  * Authenticated fetch wrapper for the user's configured Nexus
  * (PostgREST) connection — sends apikey/Authorization headers, same
@@ -145,10 +166,11 @@ export async function nxFetch(path, options = {}) {
   if (!cfg || !cfg.nexus || !cfg.nexus.url || !cfg.nexus.key) {
     throw new Error('No Nexus connection configured — open the Database tab first.');
   }
-  const { method = 'GET', body, headers = {}, prefer } = options;
+  const { method = 'GET', headers = {}, prefer } = options;
+  let { body } = options;
   const base = cfg.nexus.url.replace(/\/+$/, '');
   const cleanPath = String(path).replace(/^\/+/, '');
-  const res = await fetch(`${base}/${cleanPath}`, {
+  const send = () => fetch(`${base}/${cleanPath}`, {
     method,
     headers: {
       apikey: cfg.nexus.key,
@@ -159,8 +181,15 @@ export async function nxFetch(path, options = {}) {
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
+  let res = await send();
+  let text = res.ok ? '' : await res.text().catch(() => '');
+  const retryBody = res.ok ? null : swapQtyColumn(cleanPath, body, text);
+  if (retryBody) {
+    body = retryBody;
+    res = await send();
+    text = res.ok ? '' : await res.text().catch(() => '');
+  }
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
     const errMsg = text || res.statusText;
     auditRecord(method, cleanPath, body, 'ERROR', errMsg).catch(() => {});
     throw new Error(`Nexus ${res.status}: ${errMsg}`);
