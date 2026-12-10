@@ -399,18 +399,8 @@ function msNavigateTo(subItemId, targetTab, subItemName) {
    multi-table transaction support, so this mirrors the same
    best-effort sequential approach v16 uses).
 
-   NOTE ON A SCHEMA NAMING INCONSISTENCY IN v16 ITSELF: every READ
-   path in v16 (Process tab, Dashboard, My Space) consistently uses
-   a `qty` column on sanction_line_item/sanction_sub_item — and in a
-   couple of places v16 even has defensive fallback code like
-   `r.qty != null ? r.qty : r.quantity`, which only makes sense if at
-   some point the schema was renamed from `quantity` to `qty` and a
-   few call sites were never updated. The actual WRITE payloads in
-   v16's submitSanction()/DB.createSanction(), though, still send a
-   `quantity` field. I'm preserving that literal behavior here rather
-   than guessing — flagged clearly in the delivery notes so it can be
-   checked against the real NAS schema rather than silently "fixed"
-   on a guess that could break a working insert.
+   Quantity column: writes send `qty`. If the database only has
+   `quantity`, nxFetch (core/services.js) retries with that name.
    ================================================================ */
 let _nsInitialized = false;
 let lineItemCount = 0;
@@ -668,10 +658,8 @@ async function submitSanction() {
       item_name: liName,
       item_description: liName,
       unit: (document.getElementById(`itemUnit_${id}`)?.value || '').trim(),
-      // See the file-header note: v16's actual write payload uses
-      // `quantity`, not `qty`, even though every read path expects
-      // `qty`. Preserved as-is pending schema confirmation.
-      quantity: _qty,
+      // nxFetch retries as `quantity` if the DB has no `qty` column.
+      qty: _qty,
       unit_rate: _price,
       total_value: _total,
       department: document.getElementById(`itemDept_${id}`)?.value || 'Mechanical',
@@ -786,8 +774,7 @@ async function nsCreateSanction(sanctionData, lineItems) {
         sub_item_name: lineItems[idx].item_name,
         consignee_depot: lineItems[idx]._consignee_depot || 'SBC',
         processing_depot: lineItems[idx]._processing_depot || 'SBC',
-        // Same naming note as above — v16 writes `quantity` here too.
-        quantity: lineItems[idx].quantity || 0,
+        qty: lineItems[idx].qty || 0,
         vetted_cost: lineItems[idx]._vetted_cost || 0,
         total_value: lineItems[idx]._vetted_cost || 0,
         status: 'Indent Under Prep',
