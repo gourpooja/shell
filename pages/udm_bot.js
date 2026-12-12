@@ -19,7 +19,7 @@ let root, onMsg, S;
 
 const esc = v => String(v ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const today = () => new Date().toLocaleDateString('en-CA');
-const $ = id => root.querySelector('#' + id);
+const $ = id => root?.querySelector('#' + id) || null;
 const send = (type, data = {}) => window.postMessage({ udmBot: type, ...data }, location.origin);
 
 async function fetchRows(filter) {
@@ -44,17 +44,20 @@ function mine(row) {
 }
 
 async function loadQueue() {
+  const st = S;  // the page can be rendered again while this is loading; only the newest render may draw
   const statuses = encodeURIComponent(`(${QUEUE_STATUSES.map(s => `"${s}"`).join(',')})`);
   try {
-    S.rows = (await fetchRows(`&status=in.${statuses}&state=neq.Inactive`)).filter(mine);
+    st.rows = (await fetchRows(`&status=in.${statuses}&state=neq.Inactive`)).filter(mine);
   } catch (e) {
+    if (S !== st || !$('ub-msg')) return;
     if (/udm_po_desc|udm_consignee/.test(e.message)) {
       $('ub-msg').innerHTML = `One-time setup: run this in the Supabase SQL editor, then reopen this tab.<pre>${esc(SQL)}</pre>`;
     } else $('ub-msg').textContent = 'Could not load: ' + e.message;
     return;
   }
-  Object.assign(S, buildQueue(S.rows));
-  const count = st => S.rows.filter(r => r.status === st).length;
+  if (S !== st || !$('ub-queue')) return;
+  Object.assign(st, buildQueue(st.rows));
+  const count = status => st.rows.filter(r => r.status === status).length;
   $('ub-queue').innerHTML = `<table class="ub-t"><tr><th>Status</th><th>Sub-items</th></tr>` +
     QUEUE_STATUSES.map(s => `<tr><td>${esc(s)}</td><td>${count(s)}</td></tr>`).join('') + '</table>' +
     `<p>${S.queue.length} PO(s) to check.` + (S.noPo.length ? ` ${S.noPo.length} sub-item(s) have no PO number and are skipped: ` +
@@ -74,6 +77,7 @@ function fire() {
 }
 
 function onRun(run) {
+  if (!S || !$('ub-stop')) return;
   S.run = run;
   const done = run?.results || [];
   $('ub-stop').style.display = run?.active ? '' : 'none';
@@ -90,7 +94,8 @@ const radio = (name, value, text, on) => `<label><input type="radio" name="${nam
 
 function render_matrix() {
   const box = $('ub-matrix');
-  if (!S.rows || !S.run) { box.innerHTML = ''; return; }
+  if (!box) return;
+  if (!S?.rows || !S.run) { box.innerHTML = ''; return; }
   let ask = '', body = '', quiet = 0, waiting = 0;
   S.changes = [];
   for (const res of S.run.results.filter(r => !r.error)) {
@@ -251,7 +256,7 @@ async function propagate() {
 
 export async function render(container) {
   container.innerHTML = '';
-  if (!renderAuthGate(container, 'page:udm_bot', () => render(container))) return;
+  if (!renderAuthGate(container, 'page:udm_bot', () => { if (!container.querySelector('.ub-wrap')) render(container); })) return;
   container.innerHTML = `
     <style>
       .ub-wrap{padding:20px;height:100%;overflow:auto;box-sizing:border-box;font-family:var(--font-body);color:var(--text-primary);}
