@@ -4,16 +4,16 @@
 // -> map PO lines -> review Shell vs UDM -> Propagate accepted rows.
 // ================================================================
 import { nxFetch, showToast, getActiveSession, renderAuthGate } from '../core/services.js';
-import { QUEUE_STATUSES, buildQueue, descGroups, suggestDesc, allocate, compare, statusSupported, stagePatch,
+import { QUEUE_STATUSES, PHASES, REJECTED_STAGE, buildQueue, descGroups, suggestDesc, allocate, compare, statusSupported, stagePatch, returnNote,
   one, slList, norm } from '../core/udm_logic.js';
 import { CONSIGNEE_DEPOT } from '../core/udm_consignees.js';
 
 const SQL = "ALTER TABLE sanction_sub_item ADD COLUMN IF NOT EXISTS udm_po_desc text;\nALTER TABLE sanction_sub_item ADD COLUMN IF NOT EXISTS udm_consignee text;\nNOTIFY pgrst, 'reload schema';";
-const SELECT = 'sanction_sub_item?select=sub_item_id,sub_item_name,consignee_depot,processing_depot,qty,status,state,udm_po_desc,udm_consignee,' +
+const SELECT = 'sanction_sub_item?select=sub_item_id,sub_item_name,consignee_depot,processing_depot,qty,status,state,total_value,remarks,udm_po_desc,udm_consignee,' +
   'sanction_line_item!inner(item_name,sanction_header!inner(plan_head)),' +
   'process_detail(process_id,process_stage,loa_po_number,loa_po_date,delivery_date,commissioning_date,ptc_date,crn_number,crn_date,' +
   'vendor_name,indent_date,tender_called_on,tender_opened_on),' +
-  'bill_detail(bill_id,bill_number,bill_date,bill_amount,bill_description,co6_number,co6_date,co7_number,co7_date,payment_date,bill_status)';
+  'bill_detail(bill_id,bill_number,bill_date,bill_amount,bill_description,co6_number,co6_date,co7_number,co7_date,payment_date,bill_status,remarks)';
 
 let root, onMsg, S;
 
@@ -55,11 +55,23 @@ async function loadQueue() {
     } else $('ub-msg').textContent = 'Could not load: ' + e.message;
     return;
   }
+  // counts only: these stages are earlier than PO/LOA, so the bot does not check them
+  let early = {};
+  try {
+    const list = encodeURIComponent('("Indent Submitted","Under TC")');
+    let got = [], batch;
+    do {
+      batch = await nxFetch(`sanction_sub_item?select=sub_item_id,status,processing_depot,sanction_line_item!inner(sanction_header!inner(plan_head))&status=in.${list}&state=neq.Inactive&order=sub_item_id.asc&offset=${got.length}&limit=1000`);
+      got = got.concat(batch || []);
+    } while (batch?.length === 1000);
+    got.filter(mine).forEach(r => { early[r.status] = (early[r.status] || 0) + 1; });
+  } catch (e) { early = null; }
   if (S !== st || !$('ub-queue')) return;
   Object.assign(st, buildQueue(st.rows));
   const count = status => st.rows.filter(r => r.status === status).length;
   $('ub-queue').innerHTML = `<table class="ub-t"><tr><th>Status</th><th>Sub-items</th></tr>` +
-    QUEUE_STATUSES.map(s => `<tr><td>${esc(s)}</td><td>${count(s)}</td></tr>`).join('') + '</table>' +
+    QUEUE_STATUSES.map(s => `<tr><td>${esc(s)}</td><td>${count(s)}</td></tr>`).join('') +
+    ['Indent Submitted', 'Under TC'].map(s => `<tr><td>${esc(s)} <small>(count only, not checked)</small></td><td>${early ? early[s] || 0 : '?'}</td></tr>`).join('') + '</table>' +
     `<p>${S.queue.length} PO(s) to check.` + (S.noPo.length ? ` ${S.noPo.length} sub-item(s) have no PO number and are skipped: ` +
     esc(S.noPo.map(r => r.sub_item_name).join('; ')) : '') + '</p>';
   $('ub-fire').disabled = !S.queue.length;
@@ -96,7 +108,8 @@ function render_matrix() {
   const box = $('ub-matrix');
   if (!box) return;
   if (!S?.rows || !S.run) { box.innerHTML = ''; return; }
-  let ask = '', body = '', quiet = 0, waiting = 0;
+  let ask = '', quiet = 0, waiting = 0;
+  const body = Object.fromEntries(PHASES.map(ph => [ph, '']));
   S.changes = [];
   for (const res of S.run.results.filter(r => !r.error)) {
     const q = S.queue.find(x => x.po === res.po);
@@ -132,21 +145,25 @@ function render_matrix() {
         const name = `${esc(row.sub_item_name)} <small>[${esc(row.consignee_depot)}] qty ${esc(row.qty)} · ${esc(res.po)}</small>`;
         const { changes, notes } = compare(row, a.records, today(), { share: a.share });
         if (!changes.length && !notes.length) { quiet++; continue; }
-        body += `<tr class="ub-head"><td colspan="5">${name} <button data-act="remap" data-po="${esc(res.po)}" data-name="${esc(row.sub_item_name)}">change description</button></td></tr>`;
+        let h = `<tr class="ub-head"><td colspan="5">${name} <button data-act="remap" data-po="${esc(res.po)}" data-name="${esc(row.sub_item_name)}">change description</button></td></tr>`;
         for (const c of changes) {
-          const i = S.changes.push({ ...c, po: res.po, name: row.sub_item_name }) - 1;
-          body += `<tr><td>${esc(c.label)}</td><td>${esc(c.from) || '—'}</td><td>${esc(c.to)}</td>` +
+          const i = S.changes.push({ ...c, po: res.po, name: row.sub_item_name, phase: row.status }) - 1;
+          h += `<tr><td>${esc(c.label)}</td><td>${esc(c.from) || '—'}</td><td>${esc(c.to)}</td>` +
             `<td class="ub-warn">${esc(c.note)}</td><td><input type="checkbox" data-i="${i}" ${c.tick ? 'checked' : ''}></td></tr>`;
         }
-        body += notes.map(n => `<tr><td colspan="5" class="ub-warn">${esc(n)}</td></tr>`).join('');
+        h += notes.map(n => `<tr><td colspan="5" class="ub-warn">${esc(n)}</td></tr>`).join('');
+        body[row.status] = (body[row.status] || '') + h;
       }
     }
   }
+  const th = '<tr><th>Field</th><th>Existing (Shell)</th><th>Updated (UDM)</th><th>Remark</th><th>Accept</th></tr>';
+  const sections = PHASES.map((ph, n) => body[ph] ? `<div class="ub-phase" data-phase="${esc(ph)}"><h3>${n + 1} · ${esc(ph)} cases</h3>` +
+    `<table class="ub-t">${th}${body[ph]}</table><button class="btn" data-act="go" data-phase="${esc(ph)}">Propagate ${esc(ph)} cases</button></div>` : '').join('');
   box.innerHTML = (ask ? `<h3>Confirm once, remembered after that</h3>${ask}` : '') +
-    (body ? `<h3>Existing (Shell) → Updated (UDM)</h3><table class="ub-t"><tr><th>Field</th><th>Existing (Shell)</th><th>Updated (UDM)</th><th>Remark</th><th>Accept</th></tr>${body}</table>` : '') +
+    (sections ? `<h2>Existing (Shell) → Updated (UDM)</h2>${sections}` : '') +
     (quiet ? `<p>${quiet} sub-item(s) already match UDM.</p>` : '') +
     (waiting ? `<p>${waiting} sub-item(s) have no UDM line for their consignee yet.</p>` : '') +
-    (S.changes.length ? `<button class="btn" id="ub-go" data-act="go">Propagate accepted changes</button>` : '');
+    (S.changes.length ? `<button class="btn" id="ub-go" data-act="go">Propagate all, in order (PO Issued → Item Delivered → CRN Generated → Bill Submitted)</button>` : '');
 }
 
 const stamp = () => ({ updated_at: new Date().toISOString() });
@@ -204,13 +221,47 @@ async function applySubItem(sid, accepted, tat, log) {
       await patch(`bill_detail?bill_id=eq.${b.bill_id}`, body);
       Object.assign(b, body);
       billsTouched = true;
+    } else if (c.kind === 'remark') {
+      if (String(row.remarks || '').includes(c.to)) { log(`SKIPPED ${tag}: already in remarks`); continue; }
+      const cur = String(row.remarks || ''), block = /\[\[[\s\S]*?\]\]/g;
+      let first = true;  // one [[ ]] note only: the new one takes the old one's place
+      const next = block.test(cur)
+        ? cur.replace(block, () => (first ? ((first = false), c.to) : '')).replace(/[ \t]*\n[ \t]*(\n[ \t]*)+/g, '\n').trim()
+        : cur ? `${cur}\n${c.to}` : c.to;
+      const body = { remarks: next };
+      await patch(`sanction_sub_item?sub_item_id=eq.${sid}`, body);
+      row.remarks = body.remarks;
+    } else if (c.kind === 'stage') {
+      if (stale(p.process_stage, c)) { log(`SKIPPED ${tag}: stage changed in Shell since the check`); continue; }
+      const patchBody = c.unreject ? stagePatch(tat, row.status, p, today())
+        : stagePatch(tat, REJECTED_STAGE, p, today(), true) || { process_stage: REJECTED_STAGE };
+      if (!patchBody) { log(`SKIPPED ${tag}: no stage found in the TAT table`); continue; }
+      await patch(`process_detail?process_id=eq.${p.process_id}`, patchBody);
+      Object.assign(p, patchBody);
+      c.to = patchBody.process_stage;
+    } else if (c.kind === 'reject' || c.kind === 'reason') {
+      const b = bills.find(x => String(x.bill_id) === String(c.bill_id));
+      if (!b) { log(`SKIPPED ${tag}: bill not found`); continue; }
+      const note = returnNote(c.bill);
+      if (c.kind === 'reject' && (b.bill_status === 'Rejected' || (b.co7_number && b.co7_date) || (b.bill_status || 'Pending') !== c.from)) {
+        log(`SKIPPED ${tag}: bill changed in Shell since the check`); continue;
+      }
+      if (c.kind === 'reason' && String(b.remarks ?? '') !== String(c.from ?? '')) { log(`SKIPPED ${tag}: remarks changed in Shell since the check`); continue; }
+      const body = { remarks: b.remarks ? `${b.remarks}\n${note}` : note };
+      if (c.kind === 'reject') body.bill_status = 'Rejected';
+      await patch(`bill_detail?bill_id=eq.${b.bill_id}`, body);
+      Object.assign(b, body);
+      billsTouched = true;
     } else {
       const u = c.bill;
       if (bills.some(b => u.co6_number && String(b.co6_number) === String(u.co6_number) && String(b.bill_number) === String(u.bill_number))) {
         log(`SKIPPED ${tag}: already entered`); continue;
       }
-      const body = { sub_item_id: row.sub_item_id, created_at: now(), bill_status: u.co7_number && u.co7_date ? 'Released' : 'Pending' };
-      for (const [k, v] of Object.entries(u)) body[k] = v === '' ? null : v;
+      const body = { sub_item_id: row.sub_item_id, created_at: now(),
+        bill_status: u.returned ? 'Rejected' : u.co7_number && u.co7_date ? 'Released' : 'Pending' };
+      for (const k of ['bill_number', 'bill_date', 'bill_amount', 'co6_number', 'co6_date', 'co7_number', 'co7_date', 'payment_date', 'bill_description'])
+        body[k] = u[k] === '' || u[k] === undefined ? null : u[k];
+      if (u.returned) body.remarks = returnNote(u);
       await nxFetch('bill_detail', { method: 'POST', body, prefer: 'return=minimal' });
       bills.push(body);
       billsTouched = true;
@@ -234,11 +285,14 @@ async function applySubItem(sid, accepted, tat, log) {
   log(`OK ${st.name} · Status: ${st.from} → ${st.to}` + (stage ? ` (stage ${stage.process_stage})` : ' (no TAT stage found)'));
 }
 
-async function propagate() {
-  const picked = [...root.querySelectorAll('input[data-i]:checked')].map(i => S.changes[i.dataset.i]);
+async function propagate(phase) {
+  const scope = phase ? root.querySelector(`.ub-phase[data-phase="${CSS.escape(phase)}"]`) : root;
+  const order = ph => { const n = PHASES.indexOf(ph); return n < 0 ? 99 : n; };
+  const picked = [...scope.querySelectorAll('input[data-i]:checked')].map(i => S.changes[i.dataset.i])
+    .sort((x, y) => order(x.phase) - order(y.phase));  // PO Issued first, Bill Submitted last
   if (!picked.length) return showToast('Nothing is ticked', 'error');
   if (!confirm(`Write ${picked.length} change(s) to the database?`)) return;
-  $('ub-go').disabled = true;
+  root.querySelectorAll('[data-act=go]').forEach(b => { b.disabled = true; });
   $('ub-log').innerHTML = '';
   const log = t => $('ub-log').insertAdjacentHTML('beforeend', `<div>${esc(t)}</div>`);
   const tat = await nxFetch('process_tat?select=*&order=priority.asc').catch(() => []);
@@ -284,7 +338,7 @@ export async function render(container) {
     else if (act === 'mapdesc') confirmDesc(el.closest('fieldset'));
     else if (act === 'assign') confirmConsignee(el.closest('fieldset'));
     else if (act === 'remap') { S.editing.add(el.dataset.po + '|' + el.dataset.name); render_matrix(); }
-    else if (act === 'go') propagate();
+    else if (act === 'go') propagate(el.dataset.phase);
   });
 
   if (onMsg) window.removeEventListener('message', onMsg);

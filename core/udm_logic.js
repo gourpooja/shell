@@ -1,5 +1,8 @@
 // UDM-BOT rules: no DOM and no network, so they can be tested on their own.
 
+// the order the sequence is worked in
+export const PHASES = ['PO/LOA Issued', 'Item Delivered', 'CRN Generated', 'Bill Submitted'];
+export const REJECTED_STAGE = 'Bills Rejected';
 export const QUEUE_STATUSES = ['Bill Submitted', 'CRN Generated', 'Item Delivered', 'PO/LOA Issued'];
 const RANK = ['PO/LOA Issued', 'Item Delivered', 'CRN Generated', 'Bill Submitted', 'Bill Passed'];
 
@@ -7,7 +10,7 @@ const RANK = ['PO/LOA Issued', 'Item Delivered', 'CRN Generated', 'Bill Submitte
 const LABEL = {
   loa_po_date: 'LOA/PO Date', delivery_date: 'Delivery Date', crn_number: 'CRN No', crn_date: 'CRN Date',
   vendor_name: 'Vendor', bill_number: 'Bill No', bill_date: 'Bill Date', bill_amount: 'Bill Amount',
-  co6_number: 'CO6 No', co6_date: 'CO6 Date', co7_number: 'CO7 No', co7_date: 'CO7 Date', payment_date: 'Payment Date',
+  co6_number: 'CO6 No', co6_date: 'CO6 Date', co7_number: 'CO7 No', co7_date: 'CO7 Date', payment_date: 'Payment Date', bill_description: 'Description',
 };
 
 const blank = v => v === null || v === undefined || String(v).trim() === '' || String(v).trim() === '—';
@@ -122,19 +125,28 @@ function dateProblem(values, today) {
   return '';
 }
 
+// A bill the accounts office sent back ("Bill Returned in IPAS"): no CO7 and no payment, with a reason or the banner
+export const isReturned = r => r.bno !== undefined && !r.c7d && !r.pdt && (!!r.reason || /returned/i.test(r.ipas || ''));
+const live = r => r.bno !== undefined && !isReturned(r);
+
 // UDM bills for the mapped lines, one per vendor bill + CO6 number
 export function udmBills(records) {
   const bills = new Map();
   for (const r of records) {
-    if (r.bno === undefined || (r.reason && !r.pdt)) continue;
+    if (r.bno === undefined) continue;
     const id = key(r.bno) + '|' + key(r.c6);
     const b = bills.get(id) || { bill_number: r.bno, bill_date: r.bdt, bill_amount: 0, co6_number: r.c6,
-      co6_date: r.c6d, co7_number: r.c7, co7_date: r.c7d, payment_date: r.pdt || r.c7d };
+      co6_date: r.c6d, co7_number: r.c7, co7_date: r.c7d, payment_date: r.pdt || r.c7d,
+      returned: isReturned(r), reason: String(r.reason || '').trim(), return_date: r.rdt || '' };
     b.bill_amount = Math.round((b.bill_amount + (Number(r.amt) || 0)) * 100) / 100;
     bills.set(id, b);
   }
-  return [...bills.values()];
+  return [...bills.values()].sort((x, y) => String(x.co6_date).localeCompare(String(y.co6_date)));
 }
+
+// the return reason goes into the bill's remarks between double square brackets
+export const returnNote = u => `[[${u.reason || 'Bill returned in IPAS'}]]` + (u.return_date ? ` (returned ${u.return_date.split('-').reverse().join('-')})` : '');
+const hasNote = (remarks, u) => String(remarks || '').includes(`[[${u.reason || 'Bill returned in IPAS'}]]`);
 
 // Compare one sub-item with its PO lines. Returns { changes, notes }.
 export function compare(row, records, today, opts = {}) {
@@ -143,9 +155,18 @@ export function compare(row, records, today, opts = {}) {
   const changes = [], notes = [];
   const add = c => changes.push({ sub_item_id: row.sub_item_id, ...c });
   const full = n => qty > 0 && n >= qty - 1e-6;
+  // sub-item remarks: [[...]] notes, never written twice
+  const total = Number(row.total_value) || 0;
+  const isFinal = amt => total > 0 && Math.abs(amt - total) <= 0.1 * total;  // within 10% of the sub-item value
+  const money = n => (Math.round(n * 100) / 100).toFixed(2);
+  // Sub-item remarks keep ONE [[...]] note: a new one replaces the old one. The latest event wins; a passed bill beats a returned one.
+  let wanted = null;
+  const remark = (text, strong) => { if (!wanted || strong || !wanted.strong) wanted = { text, strong: !!strong }; };
+  const passedNote = (amt, desc) => `[[Rs${money(amt)} #${desc || ''}# Bill Passed]]`;
+  const reasonNote = u => `[[${String(u.reason || 'Bill returned in IPAS').replace(/[\[\]]/g, '')}]]`;
+  const passed = u => !u.returned && !blank(u.co7_number) && !blank(u.co7_date);
 
   records.filter(r => r.status === 'Could not read').forEach(r => notes.push(`PO Sl ${r.sl}: ${r.action}`));
-  records.filter(r => r.reason && !r.pdt).forEach(r => notes.push(`PO Sl ${r.sl}: bill ${r.bno} was returned: ${r.reason}`));
 
   const proc = (field, value, extra = {}) => {
     if (blank(value) || same(p[field], value)) return;
@@ -167,47 +188,108 @@ export function compare(row, records, today, opts = {}) {
     if (f.ro) { proc('crn_number', f.ro.no); proc('crn_date', f.ro.date); }
   } else if (received > 0) notes.push(`Part supply: received ${received} of ${qty}. Delivery/CRN fields and status are left as they are.`);
 
-  const shellBills = (row.bill_detail || []).filter(b => b.bill_status !== 'Rejected');
-  const used = new Set();
-  const bills = opts.share !== undefined && opts.share !== null ? [] : udmBills(records);
-  if (opts.share !== undefined && opts.share !== null) notes.push('Consignee shared by several Shell rows: bills are not proposed here.');
+  // Bills. Shell keeps every submission: a returned one becomes a Rejected row (reason in remarks), the
+  // resubmission is a new row, and that row is filled in when the bill is finally passed.
+  const allBills = row.bill_detail || [];
+  const liveBills = allBills.filter(b => b.bill_status !== 'Rejected');
+  const shared = opts.share !== undefined && opts.share !== null;
+  const bills = shared ? [] : udmBills(records);
+  if (shared) notes.push('Consignee shared by several Shell rows: bills are not proposed here.');
+  const claimed = new Set(), hitOf = new Map();
+  const sameCo6 = (b, u) => !blank(u.co6_number) && same(b.co6_number, u.co6_number);
+  for (const u of bills) {  // first: Shell bills with the same CO6 number (rejected ones too)
+    const h = allBills.find(b => !claimed.has(b) && sameCo6(b, u));
+    if (h) { claimed.add(h); hitOf.set(u, h); }
+  }
+  // a Shell bill entered without a CO6 number belongs to the latest submission of that bill number
+  for (const b of liveBills.filter(b => !claimed.has(b) && blank(b.co6_number) && !blank(b.bill_number))) {
+    const cand = bills.filter(u => !hitOf.has(u) && same(b.bill_number, u.bill_number));
+    const u = cand.filter(x => !x.returned).pop() || cand.pop();
+    if (u) { claimed.add(b); hitOf.set(u, b); }
+  }
+  const strangers = liveBills.filter(b => !claimed.has(b)).length;  // Shell bills UDM does not show
   for (const u of bills) {
-    const hit = shellBills.find(b => !used.has(b) && !blank(u.co6_number) && same(b.co6_number, u.co6_number)) ||
-      shellBills.find(b => !used.has(b) && !blank(u.bill_number) && same(b.bill_number, u.bill_number) && blank(b.co6_number));
-    const dates = { ...p, co6_date: u.co6_date, co7_date: u.co7_date };
+    const hit = hitOf.get(u);
+    const dates = { loa_po_date: p.loa_po_date, co6_date: u.co6_date, co7_date: u.co7_date };
     if (!hit) {
       if (!(u.bill_amount > 0)) continue;
-      const orphan = shellBills.length > 0;
-      const warn = dateProblem({ loa_po_date: p.loa_po_date, co6_date: dates.co6_date, co7_date: dates.co7_date }, today);
-      add({ kind: 'newbill', bill: u, label: 'New bill ' + u.bill_number, from: orphan ? `${shellBills.length} other bill(s) in Shell` : '',
-        to: `₹${u.bill_amount}` + (u.co6_number ? `, CO6 ${u.co6_number} ${u.co6_date}` : '') + (u.co7_number ? `, CO7 ${u.co7_number} ${u.co7_date}` : ''),
+      const warn = dateProblem(dates, today);
+      const orphan = !u.returned && strangers > 0;
+      const fin = passed(u) && isFinal(u.bill_amount);
+      if (fin) u.bill_description = 'Final';
+      if (u.returned) remark(reasonNote(u));
+      else if (passed(u)) remark(passedNote(u.bill_amount, u.bill_description), true);
+      add({ kind: 'newbill', bill: u, label: (u.returned ? 'Returned bill ' : 'New bill ') + u.bill_number,
+        from: orphan ? `${strangers} other bill(s) in Shell` : '',
+        to: (u.returned ? 'Rejected: ' + returnNote(u) + ' · ' : '') + `₹${u.bill_amount}` + (u.co6_number ? `, CO6 ${u.co6_number} ${u.co6_date}` : '') +
+          (u.co7_number ? `, CO7 ${u.co7_number} ${u.co7_date}` : '') + (fin ? ', description Final' : ''),
         tick: !orphan && !warn, note: warn || (orphan ? 'check it is not already entered' : '') });
       continue;
     }
-    used.add(hit);
+    if (hit.bill_status === 'Rejected') {  // Shell does not edit a rejected bill; only the reason may be missing
+      if (u.returned && !hasNote(hit.remarks, u))
+        add({ kind: 'reason', bill_id: hit.bill_id, bill: u, label: `Return reason (bill ${u.bill_number})`, from: hit.remarks || '', to: returnNote(u), tick: true, note: '' });
+      if (u.returned) remark(reasonNote(u));
+      continue;
+    }
+    if (u.returned) {
+      add({ kind: 'reject', bill_id: hit.bill_id, bill: u, label: `Bill ${u.bill_number} CO6 ${u.co6_number}`, from: hit.bill_status || 'Pending',
+        to: 'Rejected ' + returnNote(u), tick: true, note: 'returned in IPAS' });
+      remark(reasonNote(u));
+      continue;
+    }
     for (const f of ['bill_number', 'bill_date', 'bill_amount', 'co6_number', 'co6_date', 'co7_number', 'co7_date', 'payment_date']) {
       if (blank(u[f]) || same(hit[f], u[f])) continue;
       add({ kind: 'bill', bill_id: hit.bill_id, field: f, label: `${LABEL[f]} (bill ${u.bill_number})`,
         from: hit[f] ?? '', to: u[f], tick: blank(hit[f]), note: blank(hit[f]) ? '' : 'differs from Shell' });
     }
+    if (passed(u) && (blank(hit.co7_number) || blank(hit.co7_date))) {  // Shell says pending, UDM says passed
+      const fin = isFinal(u.bill_amount);
+      if (fin && !/final/i.test(hit.bill_description || ''))
+        add({ kind: 'bill', bill_id: hit.bill_id, field: 'bill_description', label: `Description (bill ${u.bill_number})`,
+          from: hit.bill_description ?? '', to: 'Final', tick: blank(hit.bill_description), note: `amount within 10% of sub-item value ${money(total)}` });
+      remark(passedNote(u.bill_amount, fin ? 'Final' : hit.bill_description), true);
+    }
+  }
+
+  if (wanted && !String(row.remarks || '').includes(wanted.text)) {
+    const old = String(row.remarks || '').match(/\[\[[\s\S]*?\]\]/);
+    add({ kind: 'remark', label: 'Remarks', from: row.remarks || '', to: wanted.text, tick: true, note: old ? `replaces ${old[0].slice(0, 60)}` : '' });
   }
 
   // status moves forward only when the whole quantity has reached that point
-  const billed = sumReceipts(records, r => r.bno !== undefined && !(r.reason && !r.pdt));
-  const co6 = sumReceipts(records, r => !!r.c6d);
-  const co7 = sumReceipts(records, r => !!r.c7d);
-  const target = full(co7) ? 'Bill Passed' : full(co6) && full(billed) ? 'Bill Submitted'
-    : full(received) ? 'CRN Generated' : '';
+  const billed = sumReceipts(records, live);
+  const co6 = sumReceipts(records, r => live(r) && !!r.c6d);
+  const co7 = sumReceipts(records, r => live(r) && !!r.c7d);
+  let target = full(co7) ? 'Bill Passed' : full(co6) && full(billed) ? 'Bill Submitted' : '';
+  if (!target && full(received)) {
+    const last = records.filter(r => r.dno).sort((x, y) => String(x.ddt).localeCompare(String(y.ddt))).pop();
+    target = receiptFields(last).ro ? 'CRN Generated' : 'Item Delivered';  // no RO number: delivered, no CRN yet
+  }
+  if (records.some(isReturned) && !records.some(live)) notes.push('Every bill was returned in IPAS; Shell status is not moved back.');
   const stage = String(p.process_stage || '').trim().toLowerCase();
   if (target && RANK.indexOf(target) > RANK.indexOf(row.status)) {
     if (stage === 'on hold' || stage === 'dropped') notes.push(`Status not changed: stage is ${p.process_stage}.`);
     else add({ kind: 'status', label: 'Status', from: row.status, to: target, tick: true, note: '' });
+  }
+
+  // A bill returned in IPAS puts the item in the stage "Bills Rejected"; a resubmitted bill takes it out again.
+  if (!shared) {
+    const REJ = 'Bills Rejected', cur = String(p.process_stage || '');
+    const moving = target && RANK.indexOf(target) > RANK.indexOf(row.status) && stage !== 'on hold' && stage !== 'dropped';
+    if (stage === 'on hold' || stage === 'dropped') { /* stage is left alone */ }
+    else if (records.some(isReturned) && !records.some(live)) {
+      if (cur.toLowerCase() !== REJ.toLowerCase())
+        add({ kind: 'stage', label: 'Stage', from: cur, to: REJ, tick: true, note: 'every bill returned in IPAS' });
+    } else if (cur.toLowerCase() === REJ.toLowerCase() && records.some(live) && !moving)
+      add({ kind: 'stage', unreject: true, label: 'Stage', from: cur, to: 'back to the ' + row.status + ' stage', tick: true, note: 'bill resubmitted' });
   }
   return { changes, notes };
 }
 
 // the status can only be written if the date that supports it is in the Shell after the accepted changes
 export function statusSupported(status, proc, bills) {
+  if (status === 'Item Delivered') return !!proc.delivery_date;
   if (status === 'CRN Generated') return !!proc.crn_date;
   const ok = bills.filter(b => b.bill_status !== 'Rejected');
   if (status === 'Bill Submitted') return ok.some(b => b.co6_date);
@@ -222,8 +304,8 @@ function addDays(dateStr, days) {
   d.setDate(d.getDate() + Math.round(days));
   return d.toISOString().slice(0, 10);
 }
-export function stagePatch(tat, status, row, today) {
-  const stageRow = tat.filter(t => key(t.status) === key(status)).sort((a, b) => (a.priority || 0) - (b.priority || 0))[0];
+export function stagePatch(tat, status, row, today, byStage = false) {
+  const stageRow = tat.filter(t => byStage ? key(t.process_stage) === key(status) : key(t.status) === key(status)).sort((a, b) => (a.priority || 0) - (b.priority || 0))[0];
   if (!stageRow?.process_stage) return null;
   const isNow = r => r.reference === 'log()' || r.reference === 'today()';
   const base = isNow(stageRow) ? today : row[stageRow.trigger_field] || today;
