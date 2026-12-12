@@ -270,7 +270,7 @@
 
 <script type="module">
 import { PAGES } from './pages/registry.js';
-import { getActiveSession, showToast, performLogin, performLogout, changePassword, ROLE_COLOR, getDbConfig, dbConfigParseText } from './core/services.js';
+import { getActiveSession, showToast, performLogin, performLogout, changePassword, ROLE_COLOR, getDbConfig, dbConfigParseText, rbacCan } from './core/services.js';
 
 const navEl     = document.getElementById('shell-nav');
 const contentEl = document.getElementById('shell-content');
@@ -323,6 +323,8 @@ const userMetaNameEl = document.getElementById('userMetaName');
 const userMetaRoleEl = document.getElementById('userMetaRole');
 
 function renderUserBadge() {
+  buildNav();
+  if (active) setActiveNavBtn(active.id);
   const session = getActiveSession();
   if (session) {
     const roleColor = ROLE_COLOR[session.role] || 'var(--accent-blue)';
@@ -537,7 +539,7 @@ cpConfirmInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') submi
 
 function buildNav() {
   navEl.innerHTML = '';
-  PAGES.forEach(p => {
+  PAGES.filter(p => !p.perm || rbacCan(p.perm)).forEach(p => {
     const btn = document.createElement('button');
     btn.className = 'shell-nav-btn';
     btn.textContent = p.label;

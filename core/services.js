@@ -520,6 +520,7 @@ const DEFAULT_ROLE_PERMISSIONS = {
   'page:updation':      { admin:true, master:true, 'hq-agent':true,  'field-agent':true,  analyst:false },
   'page:settings':      { admin:true, master:true, 'hq-agent':true,  'field-agent':true,  analyst:true  },
   'page:tree_explorer': { admin:true, master:true, 'hq-agent':true,  'field-agent':true,  analyst:true  },
+  'page:udm_bot':       { admin:true, master:true, 'hq-agent':true,  'field-agent':false, analyst:false },
   'utab:my-space':      { admin:true, master:true, 'hq-agent':true,  'field-agent':true,  analyst:false },
   'utab:new-sanction':  { admin:true, master:true, 'hq-agent':true,  'field-agent':false, analyst:false },
   'utab:edit-sanction': { admin:true, master:true, 'hq-agent':true,  'field-agent':false, analyst:false },
@@ -556,7 +557,7 @@ export function rbacCan(pageId) {
   if (!session?.role) return false;
   if (session.role === 'admin' || session.role === 'master') return true;
   const perms = rbacLoadPermissions();
-  const p = perms[pageId];
+  const p = perms[pageId] ?? DEFAULT_ROLE_PERMISSIONS[pageId];  // pages added after perms were saved use their default
   if (!p) return false;
   return !!p[session.role];
 }

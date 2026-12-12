@@ -16,6 +16,7 @@ export const PAGES = [
   { id: 'dashboard',     label: 'DASHBOARD',      module: './pages/procurement.js' },
   { id: 'updation',      label: 'UPDATION',       module: './pages/updation.js' },
   { id: 'tree_explorer', label: 'TREE EXPLORER',  module: './pages/tree_explorer.js' },
+  { id: 'udm_bot',       label: 'UDM-BOT',        module: './pages/udm_bot.js', perm: 'page:udm_bot' },
   { id: 'settings',      label: 'SETTINGS',       module: './pages/settings.js' },
 
   // --- Example of what your next entry will look like: ---

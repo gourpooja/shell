@@ -674,6 +674,7 @@ const ROLE_MATRIX_PAGES = [
   { id:'page:dash',          label:'Dashboard',            group:'Pages' },
   { id:'page:updation',      label:'Updation (top-level)', group:'Pages' },
   { id:'page:settings',      label:'Settings (top-level)', group:'Pages' },
+  { id:'page:udm_bot',       label:'UDM-BOT',              group:'Pages' },
   { id:'utab:new-sanction',  label:'↳ New Sanction',       group:'Updation Tabs' },
   { id:'utab:edit-sanction', label:'↳ Edit Sanction',      group:'Updation Tabs' },
   { id:'utab:sub-items',     label:'↳ Sub-Items',          group:'Updation Tabs' },
@@ -693,6 +694,7 @@ const DEFAULT_ROLE_PERMISSIONS = {
   'page:dash':          { admin:true, master:true, 'hq-agent':true,  'field-agent':true,  analyst:true  },
   'page:updation':      { admin:true, master:true, 'hq-agent':true,  'field-agent':true,  analyst:false },
   'page:settings':      { admin:true, master:true, 'hq-agent':true,  'field-agent':true,  analyst:true  },
+  'page:udm_bot':       { admin:true, master:true, 'hq-agent':true,  'field-agent':false, analyst:false },
   'utab:my-space':      { admin:true, master:true, 'hq-agent':true,  'field-agent':true,  analyst:false },
   'utab:new-sanction':  { admin:true, master:true, 'hq-agent':true,  'field-agent':false, analyst:false },
   'utab:edit-sanction': { admin:true, master:true, 'hq-agent':true,  'field-agent':false, analyst:false },
@@ -736,7 +738,7 @@ function buildRoleMatrix() {
 
   let lastGroup = '';
   body.innerHTML = ROLE_MATRIX_PAGES.map(pg => {
-    const perms = rolePermissions[pg.id] || {};
+    const perms = rolePermissions[pg.id] || DEFAULT_ROLE_PERMISSIONS[pg.id] || {};
     let groupHeader = '';
     if (pg.group !== lastGroup) {
       lastGroup = pg.group;
