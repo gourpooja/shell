@@ -114,7 +114,7 @@ function fire() {
   }
   const tasks = { indent: !!$('ub-t-ind').checked, bills: !!$('ub-t-bill').checked };
   const po = q => ({ po: q.po, date: q.date || '' });
-  send('start', { pos: tasks.bills ? S.queue.map(po) : [], tasks, consignees: tasks.indent ? getCons() : [] });
+  send('start', { pos: tasks.bills ? S.queue.map(po) : [], tasks, consignees: tasks.indent ? getCons() : [], casesAuto: tasks.indent && !!$('ub-t-case')?.checked });
   $('ub-msg').textContent = 'Daily Sequence started. Complete login and the DSC PIN in the IREPS tab.';
 }
 
@@ -309,7 +309,11 @@ async function saveDb() {
   try {
     for (let i = 0; i < rows.length; i += 100)
       await nxFetch('udm_indent_item?on_conflict=indent_no,item_sno', { method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal', body: rows.slice(i, i + 100).map(r => ({ ...r, updated_at: new Date().toISOString() })) });
-    // an indent whose item list changed: drop the old placeholder line (item_sno 0)
+    // indents that now have real item lines: drop the old "not read yet" line (item_sno 0)
+    const real = [...new Set(rows.filter(r => r.item_sno > 0).map(r => r.indent_no))];
+    for (let i = 0; i < real.length; i += 50)
+      await nxFetch(`udm_indent_item?item_sno=eq.0&indent_no=in.(${real.slice(i, i + 50).join(',')})`, { method: 'DELETE', prefer: 'return=minimal' });
+    real.forEach(no => dbLines.delete(`${no}|0`));
     nos.forEach(no => { savedAt.set(no, caseData.items[no].fetched_at); });
     showToast(`Saved ${rows.length} line(s) of ${nos.length} indent(s)`, 'success');
     dbState = 'ok';
@@ -563,7 +567,8 @@ export async function render(container) {
         <button class="btn ub-tab" data-act="tab" data-tab="fwd">Forwarded <span id="ub-fwd-n"></span></button></div>
       <div id="ub-tab-seq">
         <div class="ub-tasks"><label><input type="checkbox" id="ub-t-ind" checked> Indent list (Non-Stock Demands, last 180 days)</label>
-          <label><input type="checkbox" id="ub-t-bill" checked> Bill status of the POs below</label></div>
+          <label><input type="checkbox" id="ub-t-bill" checked> Bill status of the POs below</label>
+          <label><input type="checkbox" id="ub-t-case" checked> Case history of forwarded indents (needs the indent list)</label></div>
         <button class="btn" id="ub-fire" data-act="fire" disabled>▶ Daily Sequence</button>
         <button class="btn" id="ub-stop" data-act="stop" style="display:none">Stop</button>
         <div id="ub-queue">Loading queue…</div><div id="ub-matrix"></div><div id="ub-log"></div>
