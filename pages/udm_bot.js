@@ -7,21 +7,24 @@ import { nxFetch, showToast, getActiveSession, renderAuthGate } from '../core/se
 import { QUEUE_STATUSES, PHASES, REJECTED_STAGE, buildQueue, descGroups, suggestDesc, allocate, compare, statusSupported, stagePatch, returnNote,
   one, slList, norm } from '../core/udm_logic.js';
 import { CONSIGNEE_DEPOT } from '../core/udm_consignees.js';
-import { isForwarded, flattenIndent, stageOf, STAGES, cut } from '../core/udm_cases.js';
+import { isForwarded, flattenIndent, stageOf, STAGES, cut, dpNow } from '../core/udm_cases.js';
 
 const SQL = "ALTER TABLE sanction_sub_item ADD COLUMN IF NOT EXISTS udm_po_desc text;\nALTER TABLE sanction_sub_item ADD COLUMN IF NOT EXISTS udm_consignee text;\nNOTIFY pgrst, 'reload schema';";
 const SELECT = 'sanction_sub_item?select=sub_item_id,sub_item_name,consignee_depot,processing_depot,qty,status,state,total_value,remarks,udm_po_desc,udm_consignee,' +
   'sanction_line_item!inner(item_name,sanction_header!inner(plan_head)),' +
-  'process_detail(process_id,process_stage,loa_po_number,loa_po_date,delivery_date,commissioning_date,ptc_date,crn_number,crn_date,' +
+  'process_detail(process_id,process_stage,loa_po_number,loa_po_date,delivery_due_on,delivery_date,commissioning_date,ptc_date,crn_number,crn_date,' +
   'vendor_name,indent_date,tender_called_on,tender_opened_on),' +
   'bill_detail(bill_id,bill_number,bill_date,bill_amount,bill_description,co6_number,co6_date,co7_number,co7_date,payment_date,bill_status,remarks)';
 
 let root, onMsg, S;
 let indentData = null;                       // the last indent list pulled by the extension (survives a re-render)
 const IF = { cons: '', status: '', q: '', show: 200 };  // Indents tab filters
-const FF = { cons: '', stage: '', q: '', show: 100 };    // Forwarded tab filters
+const FF = { cons: '', stage: '', q: '', show: 100, con: 'active', match: '' };    // Forwarded tab filters
 let caseData = null;                                     // what the extension read from the Case Tracker, by indent no.
 let dbLines = new Map();                                 // saved lines (udm_indent_item), key "indent_no|item_sno"
+let supplyData = null;                                   // supply details just read by the extension, by "po|sr"
+let flags = new Map();                                   // Non-Concern indents
+let subItems = null, subState = 'idle';                  // Shell sub-items that carry an indent number
 let dbState = 'idle';                                    // idle | loading | ok | missing | error
 const savedAt = new Map();                               // indent_no -> fetched_at already written to the database
 
@@ -104,7 +107,7 @@ function updateFire() {
   const fire = $('ub-fire');
   if (!fire) return;
   const ind = $('ub-t-ind')?.checked && getCons().length > 0, bills = $('ub-t-bill')?.checked && S?.queue?.length > 0;
-  fire.disabled = !(ind || bills);
+  fire.disabled = !(ind || bills || ($('ub-t-sup')?.checked && supplyTargets().length > 0));
 }
 
 function fire() {
@@ -113,8 +116,10 @@ function fire() {
     return send('ping');
   }
   const tasks = { indent: !!$('ub-t-ind').checked, bills: !!$('ub-t-bill').checked };
+  const sup = $('ub-t-sup')?.checked ? supplyTargets() : [];
+  const dates = Object.fromEntries(fwdIndents().filter(r => r.demand_date).map(r => [r.demand_no, r.demand_date]));
   const po = q => ({ po: q.po, date: q.date || '' });
-  send('start', { pos: tasks.bills ? S.queue.map(po) : [], tasks, consignees: tasks.indent ? getCons() : [], casesAuto: tasks.indent && !!$('ub-t-case')?.checked });
+  send('start', { pos: tasks.bills ? S.queue.map(po) : [], tasks, consignees: tasks.indent ? getCons() : [], casesAuto: tasks.indent && !!$('ub-t-case')?.checked, supply: sup, dates, skip: [...flags.keys()] });
   $('ub-msg').textContent = 'Daily Sequence started. Complete login and the DSC PIN in the IREPS tab.';
 }
 
@@ -130,6 +135,7 @@ function onRun(run) {
       : `Indent list: consignee ${Math.min(ind.i + 1, ind.consignees.length)} of ${ind.consignees.length}${run.active ? '…' : ' (stopped)'}.`);
     if (ind?.errors?.length) parts.push(ind.errors.join('; ') + '.');
     const cs = run.cases;
+    if (cs?.supply?.length) parts.push(cs.done ? `Supply details: ${cs.supply.length - cs.errors.filter(x => /\|/.test(x)).length} of ${cs.supply.length} PO line(s) read.` : `Supply details: ${Math.min((cs.si || 0) + 1, cs.supply.length)} of ${cs.supply.length}${cs.i >= cs.list.length ? '…' : ' (after case history)'}.`);
     if (cs) { parts.push(cs.done ? `Case history: ${cs.list.length - cs.errors.length} of ${cs.list.length} indent(s) read.` : `Case history: ${Math.min(cs.i + 1, cs.list.length)} of ${cs.list.length}${run.active ? '…' : ' (stopped)'}.`);
       if (cs.errors.length) parts.push(cs.errors.slice(0, 3).join('; ') + (cs.errors.length > 3 ? '…' : '')); }
     if (run.pos.length) parts.push(run.active ? `Checking UDM: ${done.length} of ${run.pos.length} PO(s) done.`
@@ -144,16 +150,39 @@ const radio = (name, value, text, on) => `<label><input type="radio" name="${nam
 function render_matrix() {
   const box = $('ub-matrix');
   if (!box) return;
-  if (!S?.rows || !S.run) { box.innerHTML = ''; return; }
+  if (!S?.rows) { box.innerHTML = ''; return; }
   let ask = '', quiet = 0, waiting = 0;
   const body = Object.fromEntries(PHASES.map(ph => [ph, '']));
   S.changes = [];
-  for (const res of S.run.results.filter(r => !r.error)) {
+  // 1. lines matched to a sub-item (Forwarded tab): the supply details of their PO line are compared directly, no description matching needed
+  const viaSupply = new Set();
+  for (const l of fwdRows().filter(x => x.sub_item_id && !x.game_over && concern(x.indent_no))) {
+    const row = S.rows.find(r => String(r.sub_item_id) === String(l.sub_item_id));
+    if (!row || viaSupply.has(String(row.sub_item_id))) continue;
+    const recs = l.supply || [];
+    let changes = [], notes = [];
+    if (recs.length) { ({ changes, notes } = compare(row, recs, today(), {})); viaSupply.add(String(row.sub_item_id)); }
+    const dp = dpNow(l), pd = one(row.process_detail);
+    if (dp && String(pd.delivery_due_on || '').slice(0, 10) !== dp)
+      changes.unshift({ sub_item_id: row.sub_item_id, kind: 'proc', field: 'delivery_due_on', label: 'Delivery due on', from: pd.delivery_due_on || '', to: dp, tick: true, note: l.dp_ext ? 'extended by modification advice' : 'delivery period of the PO line' });
+    if (!changes.length && !notes.length) { quiet++; continue; }
+    const name = `${esc(row.sub_item_name)} <small>[${esc(row.consignee_depot)}] qty ${esc(row.qty)} · ${esc(l.po_no)} / ${esc(l.po_sr_no)} · indent ${esc(l.indent_no)} part ${l.item_sno}</small>`;
+    let h = `<tr class="ub-head"><td colspan="5">${name}</td></tr>`;
+    for (const c of changes) {
+      const i = S.changes.push({ ...c, po: l.po_no, name: row.sub_item_name, phase: row.status }) - 1;
+      h += `<tr><td>${esc(c.label)}</td><td>${esc(c.from) || '—'}</td><td>${esc(c.to)}</td><td class="ub-warn">${esc(c.note)}</td><td><input type="checkbox" data-i="${i}" ${c.tick ? 'checked' : ''}></td></tr>`;
+    }
+    h += notes.map(n => `<tr><td colspan="5" class="ub-warn">${esc(n)}</td></tr>`).join('');
+    body[row.status] = (body[row.status] || '') + h;
+  }
+  // 2. the other way: the On-Line Bill Status check of a PO, for sub-items not already handled above
+  for (const res of (S.run?.results || []).filter(r => !r.error)) {
     const q = S.queue.find(x => x.po === res.po);
     if (!q) continue;
     const groups = descGroups(res.records);
     const mapped = new Map(), loose = new Map();
     for (const row of q.rows) {
+      if (viaSupply.has(String(row.sub_item_id))) continue;
       const k = norm(row.udm_po_desc), g = groups.find(x => x.key === k);
       const id = res.po + '|' + row.sub_item_name;
       if (g && !S.editing.has(id)) mapped.set(g.key, [...(mapped.get(g.key) || []), row]);
@@ -254,103 +283,268 @@ function render_indent_rows() {
 }
 
 // ---------- Forwarded tab: indents "Demand Approved & Forwarded", followed through the Case Tracker ----------
-const fwdIndents = () => (indentData?.rows || []).filter(isForwarded);
+// One line per indent part (and per PO line when a part is split over several). Each line is matched once to a Shell
+// sub-item (indent number + depot, then quantity) and the match is then frozen. Indents marked Non-Concern are skipped.
+const COLS = ['indent_no', 'item_sno', 'split_no', 'indent_date', 'status', 'status_full', 'consignee_code', 'consignee_name', 'indentor', 'stock_type', 'pl_code', 'description',
+  'qty_text', 'value', 'covered_qty_text', 'regn_date', 'purchase_office', 'purchase_section', 'purchase_dept', 'purchase_unit', 'case_no', 'prop_key',
+  'proposal_no', 'proposal_date', 'proposal_approved_by', 'proposal_approved_on', 'proposal_mode', 'proposal_value',
+  'tender_no', 'tender_closing_date', 'tender_type', 'tender_estimated', 'tender_finalized_on', 'tender_finalized_by', 'tender_decision',
+  'po_no', 'po_date', 'po_sr_no', 'po_firm', 'po_value', 'po_delivery_period', 'po_status', 'po_count', 'case_json', 'fetched_at', 'fetch_error',
+  'sub_item_id', 'sub_item_name', 'matched_at', 'match_basis', 'ma_text', 'dp_ext', 'supply', 'supply_at', 'game_over'];
+const dbRow = l => { const o = {}; for (const c of COLS) o[c] = l[c] === undefined ? null : l[c]; return o; };
+const lineKey = l => `${l.indent_no}|${l.item_sno || 0}|${l.split_no || 0}`;
+const fwdIndents = () => {
+  const seen = new Map();  // an indent that serves several consignees is listed under each of them: keep it once
+  for (const r of indentData?.rows || []) if (isForwarded(r) && !seen.has(r.demand_no)) seen.set(r.demand_no, r);
+  return [...seen.values()];
+};
+const savedOf = no => [...dbLines.values()].filter(l => l.indent_no === no);
+const concern = no => !flags.get(no);
+const subOf = id => subItems?.find(s => String(s.sub_item_id) === String(id));
+const isGameOver = l => !!l.game_over || subOf(l.sub_item_id)?.status === 'Bill Passed';
+
+// the case as the extension last read it, or rebuilt from the saved lines
+function recFromSaved(rows) {
+  const parts = rows.filter(r => r.item_sno > 0);
+  if (!parts.length) return null;
+  const cases = {}, items = [];
+  for (const r of parts) {
+    if (!items.some(i => i.item_sno === r.item_sno)) items.push({ demand_no: r.indent_no, demand_date: r.indent_date, item_sno: r.item_sno, consignee: `${r.consignee_code} ${r.consignee_name}`, stock: r.stock_type,
+      description: r.description, case_no: r.case_no, tender: '', purchase_unit: r.purchase_unit, link: r.prop_key || r.case_no ? { rly: '15', file: r.case_no, rly_short: 'SWR', prop: r.prop_key } : null });
+    if (r.case_json && (r.prop_key || r.case_no)) cases[`${r.case_no}|${r.prop_key}`] = r.case_json;
+  }
+  return { fetched_at: Math.max(...parts.map(r => Date.parse(r.fetched_at) || 0)), items, cases, error: '' };
+}
+let rowsMemo = null;
+function fwdRows() {
+  if (rowsMemo) return rowsMemo;
+  const out = [], sup = supplyData?.items || {};
+  for (const ind of fwdIndents()) {
+    const saved = savedOf(ind.demand_no), fresh = caseData?.items?.[ind.demand_no];
+    const rec = fresh && !fresh.error ? fresh : recFromSaved(saved);
+    const lines = flattenIndent(ind, rec, saved, sup);
+    // a failed read keeps what was saved
+    if (fresh?.error && saved.length) { out.push(...saved.map(s => ({ ...s, fetch_error: fresh.error }))); continue; }
+    out.push(...lines);
+  }
+  rowsMemo = out.map(l => ({ ...l, game_over: isGameOver(l), _supFresh: !!(l.po_no && sup[`${l.po_no}|${l.po_sr_no}`] && !sup[`${l.po_no}|${l.po_sr_no}`].error) }));
+  return rowsMemo;
+}
+const dirty = () => { rowsMemo = null; };
+
 const fetchedAtOf = no => {
   const r = caseData?.items?.[no];
   if (r && !r.error) return r.fetched_at;
-  for (const l of dbLines.values()) if (l.indent_no === no && l.fetched_at) return new Date(l.fetched_at).getTime();
-  return 0;
+  const t = Math.max(0, ...savedOf(no).map(l => Date.parse(l.fetched_at) || 0));
+  return t;
 };
-// lines for the table: a fresh read wins, then the saved lines, then a placeholder from the indent list
-function fwdLines() {
-  const out = [];
-  for (const ind of fwdIndents()) {
-    const rec = caseData?.items?.[ind.demand_no];
-    if (rec && !rec.error) { out.push(...flattenIndent(ind, rec).map(l => ({ ...l, _fresh: true }))); continue; }
-    const saved = [...dbLines.values()].filter(l => l.indent_no === ind.demand_no);
-    if (saved.length) { out.push(...saved); continue; }
-    out.push(...flattenIndent(ind, rec));
-  }
-  return out;
-}
-// indents the next fetch would read: never read, or read over a day ago and no purchase order yet
+// indents the next fetch would read: never read, or read over a day ago and no purchase order yet; Non-Concern ones never
 function pendingCases(all) {
-  const lines = fwdLines(), now = Date.now();
+  const lines = fwdRows(), now = Date.now();
   return fwdIndents().map(r => r.demand_no).filter(no => {
+    if (!concern(no)) return false;
+    const mine = lines.filter(l => l.indent_no === no);
+    if (mine.length && mine.every(l => l.game_over)) return false;
     if (all) return true;
     const t = fetchedAtOf(no);
-    return !t || (now - t > 864e5 && !lines.some(l => l.indent_no === no && l.po_no));
+    return !t || (now - t > 864e5 && !mine.some(l => l.po_no));
   });
 }
-const unsaved = () => Object.entries(caseData?.items || {}).filter(([no, r]) => !r.error && savedAt.get(no) !== r.fetched_at).map(([no]) => no);
+// PO lines whose supply details are worth reading: matched to a sub-item that is not finished, indent not Non-Concern
+function supplyTargets() {
+  const seen = new Map();
+  for (const l of fwdRows()) {
+    if (!l.sub_item_id || l.game_over || !concern(l.indent_no) || !l.po_no || !l.po_sr_no) continue;
+    const p = l.case_json?.pos?.find(x => x.no === l.po_no && x.sr_no === l.po_sr_no)?.popup;
+    if (p) seen.set(`${p.no}|${p.sr}`, p);
+  }
+  return [...seen.values()];
+}
+const sigOf = no => {
+  const r = caseData?.items?.[no];
+  const sup = fwdRows().filter(l => l.indent_no === no && l.supply_at).map(l => l.supply_at).sort().pop() || '';
+  return `${r && !r.error ? r.fetched_at : 0}|${sup}`;
+};
+const unsaved = () => fwdIndents().map(r => r.demand_no).filter(no => {
+  const fresh = caseData?.items?.[no];
+  const supplied = fwdRows().some(l => l.indent_no === no && l._supFresh);
+  return ((fresh && !fresh.error) || supplied) && savedAt.get(no) !== sigOf(no);
+});
 
+const missingTable = e => /42P01|does not exist|PGRST205|schema cache|split_no|udm_indent_flag/i.test(String(e.message));
 async function loadDb() {
   dbState = 'loading';
   try {
     let got = [], batch;
     do {
-      batch = await nxFetch(`udm_indent_item?select=*&order=indent_no.asc,item_sno.asc&offset=${got.length}&limit=1000`);
+      batch = await nxFetch(`udm_indent_item?select=*&order=indent_no.asc,item_sno.asc,split_no.asc&offset=${got.length}&limit=1000`);
       got = got.concat(batch || []);
     } while (batch?.length === 1000);
-    dbLines = new Map(got.map(l => [`${l.indent_no}|${l.item_sno}`, l]));
-    got.forEach(l => { if (l.fetched_at) savedAt.set(l.indent_no, new Date(l.fetched_at).getTime()); });
+    dbLines = new Map(got.map(l => [lineKey(l), l]));
+    const fl = await nxFetch('udm_indent_flag?select=indent_no,non_concern&limit=5000');
+    flags = new Map((fl || []).filter(x => x.non_concern).map(x => [x.indent_no, true]));
     dbState = 'ok';
+    dirty();
+    got.forEach(l => { if (l.fetched_at) savedAt.set(l.indent_no, `${Date.parse(l.fetched_at)}|${got.filter(x => x.indent_no === l.indent_no && x.supply_at).map(x => x.supply_at).sort().pop() || ''}`); });
   } catch (e) {
-    dbState = /42P01|does not exist|PGRST205|schema cache/i.test(String(e.message)) ? 'missing' : 'error';
+    dbState = missingTable(e) ? 'missing' : 'error';
   }
   render_forwarded();
 }
 
+// ---- Shell sub-items that carry an indent number ----
+const indKey = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const indTail = s => (indKey(s).match(/(\d{7})$/) || [])[1] || '';
+const indMatch = (shellNo, no) => !!shellNo && (indKey(shellNo) === indKey(no) || (indTail(shellNo) && indTail(shellNo) === indTail(no)));
+async function loadSubItems() {
+  subState = 'loading';
+  try {
+    let pd = [], batch;
+    do {
+      batch = await nxFetch(`process_detail?select=sub_item_id,indent_number&indent_number=not.is.null&order=sub_item_id.asc&offset=${pd.length}&limit=1000`);
+      pd = pd.concat(batch || []);
+    } while (batch?.length === 1000);
+    pd = pd.filter(x => String(x.indent_number || '').trim());
+    const ids = [...new Set(pd.map(x => x.sub_item_id))], info = new Map();
+    for (let i = 0; i < ids.length; i += 100) {
+      const rows = await nxFetch(`sanction_sub_item?select=sub_item_id,sub_item_name,consignee_depot,qty,status,state,total_value&sub_item_id=in.(${ids.slice(i, i + 100).join(',')})`);
+      (rows || []).forEach(r => info.set(String(r.sub_item_id), r));
+    }
+    subItems = pd.map(x => ({ ...(info.get(String(x.sub_item_id)) || { sub_item_id: x.sub_item_id }), indent_number: x.indent_number })).filter(s => s.state !== 'Inactive');
+    subState = 'ok';
+  } catch (e) { subState = 'error'; subItems = null; }
+  render_forwarded();
+}
+const depotKeys = code => [].concat(CONSIGNEE_DEPOT[code] || []).map(n => String(n).replace(/\s+/g, '').toUpperCase());
+// the sub-item candidates for a line: same indent number and depot; if several, same quantity; not already taken by another line
+function suggest(l) {
+  if (!subItems || !l.item_sno) return { list: [], pick: null, basis: '' };
+  const taken = new Set(fwdRows().filter(x => x.sub_item_id && lineKey(x) !== lineKey(l)).map(x => String(x.sub_item_id)));
+  let list = subItems.filter(s => indMatch(s.indent_number, l.indent_no) && !taken.has(String(s.sub_item_id)));
+  const dk = depotKeys(l.consignee_code);
+  const byDepot = dk.length ? list.filter(s => dk.includes(String(s.consignee_depot || '').replace(/\s+/g, '').toUpperCase())) : [];
+  if (byDepot.length) list = byDepot;
+  let basis = 'indent+depot';
+  if (list.length > 1) {
+    const q = parseFloat(String(l.qty_text || '').replace(/,/g, ''));
+    const bq = list.filter(s => Number(s.qty) === q);
+    if (bq.length && bq.length < list.length) { list = bq; basis = 'indent+depot+qty'; }
+  }
+  return { list, pick: list.length === 1 && byDepot.length ? list[0] : null, basis };
+}
+
+async function upsertLines(rows) {
+  for (let i = 0; i < rows.length; i += 100)
+    await nxFetch('udm_indent_item?on_conflict=indent_no,item_sno,split_no', { method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal', body: rows.slice(i, i + 100).map(r => ({ ...dbRow(r), updated_at: new Date().toISOString() })) });
+  rows.forEach(r => dbLines.set(lineKey(r), dbRow(r)));
+  dirty();
+}
 async function saveDb() {
   const nos = unsaved();
   if (!nos.length) return;
-  const byNo = new Map(fwdIndents().map(r => [r.demand_no, r]));
-  const rows = nos.flatMap(no => byNo.has(no) ? flattenIndent(byNo.get(no), caseData.items[no]) : []);
+  const rows = fwdRows().filter(l => nos.includes(l.indent_no));
   try {
-    for (let i = 0; i < rows.length; i += 100)
-      await nxFetch('udm_indent_item?on_conflict=indent_no,item_sno', { method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal', body: rows.slice(i, i + 100).map(r => ({ ...r, updated_at: new Date().toISOString() })) });
-    // indents that now have real item lines: drop the old "not read yet" line (item_sno 0)
+    await upsertLines(rows);
     const real = [...new Set(rows.filter(r => r.item_sno > 0).map(r => r.indent_no))];
-    for (let i = 0; i < real.length; i += 50)
+    for (let i = 0; i < real.length; i += 50)  // the "not read yet" line is no longer needed
       await nxFetch(`udm_indent_item?item_sno=eq.0&indent_no=in.(${real.slice(i, i + 50).join(',')})`, { method: 'DELETE', prefer: 'return=minimal' });
-    real.forEach(no => dbLines.delete(`${no}|0`));
-    nos.forEach(no => { savedAt.set(no, caseData.items[no].fetched_at); });
+    real.forEach(no => dbLines.delete(`${no}|0|0`));
+    nos.forEach(no => savedAt.set(no, sigOf(no)));
     showToast(`Saved ${rows.length} line(s) of ${nos.length} indent(s)`, 'success');
     dbState = 'ok';
-    rows.forEach(r => dbLines.set(`${r.indent_no}|${r.item_sno}`, r));
   } catch (e) {
-    dbState = /42P01|does not exist|PGRST205|schema cache/i.test(String(e.message)) ? 'missing' : dbState;
+    if (missingTable(e)) dbState = 'missing';
     showToast('Could not save: ' + e.message, 'error');
   }
+  dirty();
   render_forwarded();
 }
 
-function startCases(list) {
-  if (!list.length) return showToast('Nothing to fetch', 'error');
+async function setMatch(key, subId, basis) {
+  const l = fwdRows().find(x => lineKey(x) === key);
+  const s = subOf(subId);
+  if (!l) return;
+  const next = subId ? { ...l, sub_item_id: String(subId), sub_item_name: s?.sub_item_name || '', matched_at: new Date().toISOString(), match_basis: basis || 'manual' }
+    : { ...l, sub_item_id: null, sub_item_name: '', matched_at: null, match_basis: '' };
+  try { await upsertLines([next]); showToast(subId ? 'Matched and frozen' : 'Match removed', 'success'); }
+  catch (e) { showToast('Could not save: ' + e.message, 'error'); }
+  render_forwarded();
+}
+async function confirmAllSuggested() {
+  const todo = fwdRows().filter(l => !l.sub_item_id && l.item_sno).map(l => ({ l, s: suggest(l) })).filter(x => x.s.pick);
+  if (!todo.length) return;
+  const seen = new Set();
+  const rows = todo.filter(x => !seen.has(String(x.s.pick.sub_item_id)) && seen.add(String(x.s.pick.sub_item_id)))
+    .map(x => ({ ...x.l, sub_item_id: String(x.s.pick.sub_item_id), sub_item_name: x.s.pick.sub_item_name || '', matched_at: new Date().toISOString(), match_basis: x.s.basis }));
+  try { await upsertLines(rows); showToast(`Matched ${rows.length} line(s)`, 'success'); }
+  catch (e) { showToast('Could not save: ' + e.message, 'error'); }
+  render_forwarded();
+}
+async function setConcern(no, nonConcern) {
+  try {
+    await nxFetch('udm_indent_flag?on_conflict=indent_no', { method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal', body: [{ indent_no: no, non_concern: nonConcern, updated_at: new Date().toISOString() }] });
+    if (nonConcern) flags.set(no, true); else flags.delete(no);
+  } catch (e) { showToast('Could not save: ' + e.message, 'error'); }
+  render_forwarded();
+}
+// choose which PO line(s) of the case belong to a part: one line each, with its own sub-item
+async function usePoLines(no, item, picks) {
+  const ind = fwdIndents().find(r => r.demand_no === no);
+  const saved = savedOf(no), rec = (caseData?.items?.[no] && !caseData.items[no].error) ? caseData.items[no] : recFromSaved(saved);
+  if (!ind || !rec || !picks.length) return;
+  const old = fwdRows().filter(l => l.indent_no === no && l.item_sno === item);
+  const fake = picks.map((p, k) => ({ indent_no: no, item_sno: item, split_no: k, po_no: p.split('|')[0], po_sr_no: p.split('|')[1], sub_item_id: old.find(o => (o.split_no || 0) === k)?.sub_item_id || null,
+    sub_item_name: old.find(o => (o.split_no || 0) === k)?.sub_item_name || '', matched_at: null, match_basis: '' }));
+  const rows = flattenIndent(ind, rec, fake, supplyData?.items || {}).filter(l => l.item_sno === item);
+  try {
+    await upsertLines(rows);
+    await nxFetch(`udm_indent_item?indent_no=eq.${encodeURIComponent(no)}&item_sno=eq.${item}&split_no=gt.${picks.length - 1}`, { method: 'DELETE', prefer: 'return=minimal' });
+    [...dbLines.keys()].forEach(k => { const [n, i, s] = k.split('|'); if (n === no && +i === item && +s >= picks.length) dbLines.delete(k); });
+    dirty();
+    showToast('PO lines recorded', 'success');
+  } catch (e) { showToast('Could not save: ' + e.message, 'error'); }
+  render_forwarded();
+}
+
+function startCases(list, withCases = true) {
+  const supply = (!withCases || $('ub-t-sup')?.checked !== false) ? supplyTargets() : [];
+  if (withCases && !list.length && !supply.length) return showToast('Nothing to fetch', 'error');
+  if (!withCases && !supply.length) return showToast('No matched PO lines to read yet', 'error');
   if (!S?.bot) { $('ub-msg').textContent = 'Bot extension not detected. Install or reload it, then refresh this page.'; return send('ping'); }
-  send('start', { pos: [], tasks: { indent: false, bills: false, cases: true }, consignees: [], cases: list });
-  $('ub-msg').textContent = `Case history started for ${list.length} indent(s). Complete login and the DSC PIN in the IREPS tab.`;
+  const dates = Object.fromEntries(fwdIndents().filter(r => r.demand_date).map(r => [r.demand_no, r.demand_date]));
+  const skip = [...flags.keys()];
+  send('start', { pos: [], tasks: { indent: false, bills: false, cases: true }, consignees: [], cases: withCases ? list : [], supply, dates, skip });
+  $('ub-msg').textContent = `Started: ${withCases ? list.length + ' indent(s) for case history' : ''}${withCases && supply.length ? ' and ' : ''}${supply.length ? supply.length + ' PO line(s) for supply details' : ''}. Complete login and the DSC PIN in the IREPS tab.`;
 }
 
 function render_forwarded() {
+  rowsMemo = null;
   const box = $('ub-fwd');
   if (!box) return;
   const all = fwdIndents();
   $('ub-fwd-n').textContent = all.length ? `(${all.length})` : '';
   if (!all.length) { box.innerHTML = '<p>No forwarded indents yet. Pull the indent list first (Daily Sequence tab).</p>'; return; }
-  const lines = fwdLines();
-  const pend = pendingCases(false).length, un = unsaved().length;
-  const hint = dbState === 'missing' ? `<p class="ub-warn">The saving table does not exist yet. Run <code>sql/udm_indent.sql</code> in Supabase, then press Reload.</p>`
-    : dbState === 'error' ? '<p class="ub-warn">Could not read saved lines from the database.</p>' : dbState === 'loading' ? '<p>Reading saved lines…</p>' : '';
+  const lines = fwdRows();
+  const pend = pendingCases(false).length, un = unsaved().length, tg = supplyTargets().length;
+  const sugg = lines.filter(l => !l.sub_item_id && l.item_sno && suggest(l).pick).length;
+  const errs = new Map();
+  lines.forEach(l => l.fetch_error && errs.set(l.fetch_error, (errs.get(l.fetch_error) || 0) + 1));
+  const errNote = errs.size ? `<p class="ub-warn">Case history errors: ${[...errs].slice(0, 3).map(([m, n]) => `${esc(String(m).slice(0, 200))} (${n})`).join(' | ')}</p>` : '';
+  const hint = errNote + (dbState === 'missing' ? `<p class="ub-warn">Setup needed: run <code>sql/udm_indent.sql</code> and then <code>sql/udm_indent_v2.sql</code> in Supabase, then press Reload saved.</p>`
+    : dbState === 'error' ? '<p class="ub-warn">Could not read saved lines from the database.</p>' : dbState === 'loading' ? '<p>Reading saved lines…</p>' : '') +
+    (subState === 'error' ? '<p class="ub-warn">Could not read Shell sub-items for matching.</p>' : subState === 'loading' ? '<p>Reading Shell sub-items…</p>' : '');
   const cons = new Map();
   lines.forEach(l => cons.set(l.consignee_code, l.consignee_name || ''));
   const opt = (v, t, cur) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(t)}</option>`;
-  box.innerHTML = `<div class="ub-bar"><button class="btn" data-act="fetchcases">Fetch case history (${pend} new / not updated today)</button> ` +
-    `<button class="btn" data-act="fetchall">Refresh all (${all.length})</button> <button class="btn" data-act="savecases" ${un ? '' : 'disabled'}>Save to database (${un})</button> ` +
-    `<button class="btn" data-act="reloaddb">Reload saved</button></div>${hint}<div id="ub-fwd-prog"></div>` +
+  box.innerHTML = `<div class="ub-bar"><button class="btn" data-act="fetchcases">Fetch case history (${pend})</button> ` +
+    `<button class="btn" data-act="fetchall">Refresh all</button> <button class="btn" data-act="fetchsupply" ${tg ? '' : 'disabled'}>Supply details only (${tg} PO line(s))</button> ` +
+    `<button class="btn" data-act="matchall" ${sugg ? '' : 'disabled'}>Confirm suggested matches (${sugg})</button> ` +
+    `<button class="btn" data-act="savecases" ${un ? '' : 'disabled'}>Save to database (${un})</button> <button class="btn" data-act="reloaddb">Reload saved</button></div>${hint}<div id="ub-fwd-prog"></div>` +
     `<div class="ub-filters"><label>Consignee <select id="ub-g-cons">${opt('', 'All', FF.cons)}${[...cons].filter(([c]) => c).map(([c, l]) => opt(c, `${c} ${l.split(',')[0]}`, FF.cons)).join('')}</select></label> ` +
     `<label>Stage <select id="ub-g-stage">${opt('', 'All', FF.stage)}${STAGES.map(s => opt(s, `${s} (${lines.filter(l => stageOf(l) === s).length})`, FF.stage)).join('')}</select></label> ` +
-    `<label>Search <input id="ub-g-q" value="${esc(FF.q)}" placeholder="indent, item, case, tender, PO, firm"></label></div><div id="ub-fwd-table"></div>`;
+    `<label>Show <select id="ub-g-con">${opt('active', 'Concerned indents', FF.con)}${opt('non', 'Non-Concern indents', FF.con)}${opt('all', 'All', FF.con)}</select></label> ` +
+    `<label>Match <select id="ub-g-match">${opt('', 'All', FF.match)}${opt('no', 'Not matched', FF.match)}${opt('yes', 'Matched', FF.match)}${opt('over', 'Game over', FF.match)}</select></label> ` +
+    `<label>Search <input id="ub-g-q" value="${esc(FF.q)}" placeholder="indent, item, case, tender, PO, firm, sub-item"></label></div><div id="ub-fwd-table"></div>`;
   render_forwarded_rows();
 }
 
@@ -358,39 +552,54 @@ function render_forwarded_rows() {
   const box = $('ub-fwd-table');
   if (!box) return;
   const q = FF.q.trim().toLowerCase();
-  const list = fwdLines().filter(l => (!FF.cons || l.consignee_code === FF.cons) && (!FF.stage || stageOf(l) === FF.stage) &&
-    (!q || [l.indent_no, l.description, l.pl_code, l.case_no, l.tender_no, l.po_no, l.po_firm, l.proposal_no].join(' ').toLowerCase().includes(q)))
-    .sort((a, b) => String(b.indent_date).localeCompare(String(a.indent_date)) || String(a.indent_no).localeCompare(String(b.indent_no)) || a.item_sno - b.item_sno);
+  const list = fwdRows().filter(l => (!FF.cons || l.consignee_code === FF.cons) && (!FF.stage || stageOf(l) === FF.stage) &&
+    (FF.con === 'all' || (FF.con === 'non') === !concern(l.indent_no)) &&
+    (!FF.match || (FF.match === 'no' ? !l.sub_item_id && !l.game_over : FF.match === 'yes' ? !!l.sub_item_id : l.game_over)) &&
+    (!q || [l.indent_no, l.description, l.pl_code, l.case_no, l.tender_no, l.po_no, l.po_firm, l.proposal_no, l.sub_item_id, l.sub_item_name].join(' ').toLowerCase().includes(q)))
+    .sort((a, b) => String(b.indent_date).localeCompare(String(a.indent_date)) || String(a.indent_no).localeCompare(String(b.indent_no)) || a.item_sno - b.item_sno || (a.split_no || 0) - (b.split_no || 0));
   const shown = list.slice(0, FF.show);
   const d = x => x ? dmyFmt(String(x).slice(0, 10)) : '';
-  const cell = (...parts) => parts.filter(Boolean).map(esc).join('<br>');
-  box.innerHTML = `<p>${list.length} item line(s)</p>` + (shown.length ?
-    `<table class="ub-t"><tr><th>Indent / Item</th><th>Item</th><th>Qty</th><th>Value ₹</th><th>Case</th><th>Proposal</th><th>Tender</th><th>Purchase Order</th><th>Stage</th></tr>` +
-    shown.map(l => `<tr><td>${cell(l.indent_no + (l.item_sno ? ' / ' + l.item_sno : ''), d(l.indent_date), l.consignee_name)}</td>` +
-      `<td><small>${esc(l.pl_code)}</small> ${esc(cut(l.description, 75))}</td><td>${esc(l.qty_text)}${l.covered_qty_text ? `<br><small>covered ${esc(l.covered_qty_text)}</small>` : ''}</td>` +
-      `<td style="text-align:right">${esc(money(l.value))}</td><td>${cell(l.case_no, l.purchase_unit)}</td>` +
-      `<td>${cell(l.proposal_no, d(l.proposal_date) && 'on ' + d(l.proposal_date), l.proposal_mode, l.proposal_approved_on && 'approved ' + d(l.proposal_approved_on))}</td>` +
-      `<td>${cell(l.tender_no, l.tender_closing_date && 'closes ' + d(l.tender_closing_date), l.tender_decision)}</td>` +
-      `<td>${cell(l.po_no, l.po_date && 'dt. ' + d(l.po_date), l.po_firm, l.po_value && '₹' + money(l.po_value), l.po_delivery_period && 'DP ' + l.po_delivery_period, l.po_status)}</td>` +
-      `<td title="${esc(l.fetch_error || '')}">${esc(stageOf(l))}</td></tr>` +
-      (l.case_json && (l.case_json.pos?.length > 1 || l.case_json.proposals?.length > 1 || l.case_json.tenders?.length > 1 || l.case_json.mas?.length)
-        ? `<tr class="ub-sub"><td colspan="9"><small>${esc(caseSummary(l.case_json))}</small></td></tr>` : '')).join('') + '</table>' : '') +
+  const matchCell = l => {
+    if (!l.item_sno) return '<td colspan="2"></td>';
+    if (l.sub_item_id) return `<td>${esc(l.sub_item_id)}${l.game_over ? ' <b title="Bill passed: nothing more to follow">game over</b>' : ''}</td><td title="matched ${esc(d(l.matched_at))} · ${esc(l.match_basis)}">${esc(l.sub_item_name)} ` +
+      (l.game_over ? '' : `<button class="btn" data-act="unmatch" data-key="${esc(lineKey(l))}" title="Unfreeze this match">✕</button>`) + '</td>';
+    if (subState !== 'ok') return '<td colspan="2"><small>' + (subState === 'loading' ? 'reading sub-items…' : '—') + '</small></td>';
+    const s = suggest(l);
+    if (!s.list.length) return '<td colspan="2"><small>no sub-item with this indent no.</small></td>';
+    return `<td colspan="2"><select data-key="${esc(lineKey(l))}" data-basis="${esc(s.basis)}"><option value="">— choose —</option>` +
+      s.list.map(x => `<option value="${esc(x.sub_item_id)}" ${s.pick && String(s.pick.sub_item_id) === String(x.sub_item_id) ? 'selected' : ''}>${esc(x.sub_item_id)} · ${esc(cut(x.sub_item_name, 40))} · ${esc(x.consignee_depot || '')} · ${esc(x.qty)} · ${esc(x.status)}</option>`).join('') +
+      `</select> <button class="btn" data-act="match">Match</button></td>`;
+  };
+  const poCell = l => {
+    const unresolved = !l.po_no && l.po_count > 0;
+    const picker = (l.candidates?.length > 1 && !l.sub_item_id) ? `<details><summary>${unresolved ? `choose PO line (${l.candidates.length})` : 'change / split'}</summary>` +
+      l.candidates.map(c => `<label style="display:block"><input type="checkbox" value="${esc(c.no)}|${esc(c.sr)}" ${c.no === l.po_no && c.sr === l.po_sr_no ? 'checked' : ''}> ${esc(c.no)} / ${esc(c.sr)} · ₹${esc(money(c.value))} · ${esc(cut(c.firm, 20))}${/cancel/i.test(c.status || '') ? ' · cancelled' : ''}</label>`).join('') +
+      `<button class="btn" data-act="usepo" data-ind="${esc(l.indent_no)}" data-item="${l.item_sno}">Use selected</button></details>` : '';
+    return `<td>${esc(l.po_no ? l.po_no + ' / ' + l.po_sr_no : '')}${unresolved ? '' : ''}${picker}</td><td>${esc(d(l.po_date))}</td><td title="${esc(l.po_firm)}">${esc(cut(l.po_firm, 22))}</td>` +
+      `<td style="text-align:right">${esc(money(l.po_value))}</td><td>${esc(d(isoDp(l.po_delivery_period)))}</td><td>${esc(l.po_status)}</td>`;
+  };
+  box.innerHTML = `<p>${list.length} line(s)</p>` + (shown.length ?
+    `<div style="overflow:auto;max-height:75vh"><table class="ub-t" style="font-size:12px;min-width:2300px"><tr><th>Sl</th><th>Indent No</th><th>Part</th><th>Indent date</th><th>Consignee</th><th>Item detail</th><th>Qty</th><th>Value ₹</th>` +
+    `<th>Case</th><th>Proposal</th><th>Tender</th><th>PO No / Sl</th><th>PO date</th><th>Firm</th><th>PO amount ₹</th><th>DP</th><th>PO status</th><th>Stage</th><th>MA</th><th>DP extension</th>` +
+    `<th>Sub-item ID</th><th>Sub-item name</th><th>Non-concern</th></tr>` +
+    shown.map((l, i) => `<tr${concern(l.indent_no) ? '' : ' style="opacity:.55"'}><td>${i + 1}</td><td>${esc(l.indent_no)}</td><td>${l.item_sno || ''}${l.split_no ? '.' + l.split_no : ''}</td><td>${esc(d(l.indent_date))}</td>` +
+      `<td title="${esc(l.consignee_name)}">${esc(l.consignee_code)}<br><small>${esc(cut(String(l.consignee_name).split(',')[0], 18))}</small></td>` +
+      `<td title="${esc(l.description)}"><small>${esc(l.pl_code)}</small> ${esc(cut(l.description, 75))}</td><td>${esc(l.qty_text)}</td><td style="text-align:right">${esc(money(l.value))}</td>` +
+      `<td>${esc(l.case_no)}</td><td>${esc(l.proposal_no)}${l.proposal_date ? '<br><small>' + esc(d(l.proposal_date)) + '</small>' : ''}</td>` +
+      `<td>${esc(l.tender_no)}${l.tender_closing_date ? '<br><small>closes ' + esc(d(l.tender_closing_date)) + '</small>' : ''}</td>` +
+      poCell(l) + `<td title="${esc(l.fetch_error || '')}">${esc(stageOf(l))}${l.fetch_error ? `<br><small class="ub-warn">${esc(String(l.fetch_error).slice(0, 80))}</small>` : ''}</td>` +
+      `<td title="${esc(l.ma_text)}"><small>${esc(cut(l.ma_text, 60))}</small></td><td>${esc(d(l.dp_ext))}</td>` + matchCell(l) +
+      `<td><input type="checkbox" data-act="concern" data-ind="${esc(l.indent_no)}" ${concern(l.indent_no) ? '' : 'checked'} title="Skip this indent for fetching and updating"></td></tr>`).join('') + '</table></div>' : '') +
     (list.length > shown.length ? `<button class="btn" data-act="morefwd">Show more (${list.length - shown.length} left)</button>` : '');
 }
-// everything in the case, one line each, for cases with several proposals / tenders / POs
-function caseSummary(c) {
-  const d = x => x ? dmyFmt(x) : '';
-  return [...(c.proposals || []).map(x => `Proposal ${x.no} ${d(x.date)} ${x.mode} ₹${money(x.value)}`),
-    ...(c.tenders || []).map(x => `Tender ${x.no} closes ${d(x.closing_date)} ${x.type} ${x.decision}`),
-    ...(c.pos || []).map(x => `PO ${x.no} dt. ${d(x.date)} sr ${x.sr_no} ${x.consignee} ${x.firm} ₹${money(x.value)} ${x.status}`),
-    ...(c.mas || []).map(x => `MA ${x.ma_no} ${d(x.ma_date)} on PO ${x.po_no}: ${x.description} ${x.from} → ${x.to}`)].join('  ·  ');
-}
+// the PO delivery period is a date when IREPS gives one
+const isoDp = x => (/^\d{4}-\d\d-\d\d/.test(String(x || '')) ? String(x).slice(0, 10) : '');
 
 function showTab(name) {
   $('ub-tab-seq').style.display = name === 'seq' ? '' : 'none';
   $('ub-tab-ind').style.display = name === 'ind' ? '' : 'none';
   $('ub-tab-fwd').style.display = name === 'fwd' ? '' : 'none';
-  if (name === 'fwd' && dbState === 'idle') loadDb();
+  if (name === 'fwd') { if (dbState === 'idle') loadDb(); if (subState === 'idle') loadSubItems(); }
   root.querySelectorAll('[data-act=tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
 }
 
@@ -568,7 +777,8 @@ export async function render(container) {
       <div id="ub-tab-seq">
         <div class="ub-tasks"><label><input type="checkbox" id="ub-t-ind" checked> Indent list (Non-Stock Demands, last 180 days)</label>
           <label><input type="checkbox" id="ub-t-bill" checked> Bill status of the POs below</label>
-          <label><input type="checkbox" id="ub-t-case" checked> Case history of forwarded indents (needs the indent list)</label></div>
+          <label><input type="checkbox" id="ub-t-case" checked> Case history of forwarded indents (needs the indent list)</label>
+          <label><input type="checkbox" id="ub-t-sup" checked> Supply details of matched PO lines (from the Case Tracker; replaces the PO bill-status check for them)</label></div>
         <button class="btn" id="ub-fire" data-act="fire" disabled>▶ Daily Sequence</button>
         <button class="btn" id="ub-stop" data-act="stop" style="display:none">Stop</button>
         <div id="ub-queue">Loading queue…</div><div id="ub-matrix"></div><div id="ub-log"></div>
@@ -596,6 +806,11 @@ export async function render(container) {
     else if (act === 'morefwd') { FF.show += 100; render_forwarded_rows(); }
     else if (act === 'fetchcases') startCases(pendingCases(false));
     else if (act === 'fetchall') startCases(pendingCases(true));
+    else if (act === 'fetchsupply') startCases([], false);
+    else if (act === 'matchall') confirmAllSuggested();
+    else if (act === 'match') { const s = el.parentElement.querySelector('select'); if (s?.value) setMatch(s.dataset.key, s.value, s.dataset.basis); }
+    else if (act === 'unmatch') setMatch(el.dataset.key, null);
+    else if (act === 'usepo') usePoLines(el.dataset.ind, +el.dataset.item, [...el.closest('details').querySelectorAll('input:checked')].map(i => i.value));
     else if (act === 'savecases') saveDb();
     else if (act === 'reloaddb') loadDb();
   });
@@ -606,7 +821,10 @@ export async function render(container) {
     else if (e.target.id === 'ub-f-status') { IF.status = e.target.value; IF.show = 200; render_indent_rows(); }
     else if (e.target.id === 'ub-g-cons') { FF.cons = e.target.value; FF.show = 100; render_forwarded_rows(); }
     else if (e.target.id === 'ub-g-stage') { FF.stage = e.target.value; FF.show = 100; render_forwarded_rows(); }
-    else if (e.target.id === 'ub-t-ind' || e.target.id === 'ub-t-bill') updateFire();
+    else if (e.target.id === 'ub-g-con') { FF.con = e.target.value; FF.show = 100; render_forwarded_rows(); }
+    else if (e.target.id === 'ub-g-match') { FF.match = e.target.value; FF.show = 100; render_forwarded_rows(); }
+    else if (e.target.dataset?.act === 'concern') setConcern(e.target.dataset.ind, e.target.checked);
+    else if (e.target.id === 'ub-t-ind' || e.target.id === 'ub-t-bill' || e.target.id === 'ub-t-sup') updateFire();
   });
   wrap.addEventListener('input', e => {
     if (e.target.id === 'ub-f-q') { IF.q = e.target.value; IF.show = 200; render_indent_rows(); }
@@ -623,7 +841,8 @@ export async function render(container) {
     S.bot = true;
     if (e.data.udmBotReply === 'run') onRun(e.data.run);
     if (e.data.udmBotReply === 'indent') { indentData = e.data.indent; render_indent(); render_forwarded(); }
-    if (e.data.udmBotReply === 'cases') { caseData = e.data.cases; render_forwarded(); }
+    if (e.data.udmBotReply === 'cases') { caseData = e.data.cases; render_forwarded(); render_matrix(); }
+    if (e.data.udmBotReply === 'supply') { supplyData = e.data.supply; render_forwarded(); render_matrix(); }
   };
   window.addEventListener('message', onMsg);
   await loadQueue();

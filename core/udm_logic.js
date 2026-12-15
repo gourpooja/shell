@@ -8,7 +8,7 @@ const RANK = ['PO/LOA Issued', 'Item Delivered', 'CRN Generated', 'Bill Submitte
 
 
 const LABEL = {
-  loa_po_date: 'LOA/PO Date', delivery_date: 'Delivery Date', crn_number: 'CRN No', crn_date: 'CRN Date',
+  loa_po_date: 'LOA/PO Date', delivery_due_on: 'Delivery due on', delivery_date: 'Delivery Date', crn_number: 'CRN No', crn_date: 'CRN Date',
   vendor_name: 'Vendor', bill_number: 'Bill No', bill_date: 'Bill Date', bill_amount: 'Bill Amount',
   co6_number: 'CO6 No', co6_date: 'CO6 Date', co7_number: 'CO7 No', co7_date: 'CO7 Date', payment_date: 'Payment Date', bill_description: 'Description',
 };
@@ -101,11 +101,11 @@ export function allocate(rows, group, depotOf = {}) {
   return { by, pending };
 }
 
-const dmy = s => { const m = /(\d\d)[-\/](\d\d)[-\/](\d{4})/.exec(s || ''); return m ? `${m[3]}-${m[2]}-${m[1]}` : ''; };
+const dmy = s => { const m = /(?<![\d-])(\d\d)[-\/](\d\d)[-\/](\d{4})(?!\d)/.exec(s || ''); return m ? `${m[3]}-${m[2]}-${m[1]}` : ''; };
 // DMTR gives Delivery Date; RO gives CRN No and CRN Date. One unlabelled number and date does both.
 export function receiptFields(r) {
   const out = { dmtr: null, ro: null };
-  for (const m of String(r.raw || '').matchAll(/\b(DMTR|RO)\b\s*[:\-]?\s*(.+?)\s*(\d\d[-\/]\d\d[-\/]\d{4})/gi))
+  for (const m of String(r.raw || '').matchAll(/\b(DMTR|RO)\b\s*[:\-]?\s*(.+?)\s*((?<![\d-])\d\d[-\/]\d\d[-\/]\d{4}(?!\d))/gi))
     out[m[1].toLowerCase()] = { no: m[2].trim(), date: dmy(m[3]) };
   if (out.dmtr || out.ro) return out;
   const both = { no: r.dno, date: r.ddt };
