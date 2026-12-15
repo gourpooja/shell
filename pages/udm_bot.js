@@ -3,6 +3,7 @@
 // Daily Sequence: queue sub-items -> bot extension reads UDM by PO
 // -> map PO lines -> review Shell vs UDM -> Propagate accepted rows.
 // ================================================================
+import { downloadXlsx } from '../core/udm_xlsx.js';
 import { nxFetch, showToast, getActiveSession, renderAuthGate } from '../core/services.js';
 import { QUEUE_STATUSES, PHASES, REJECTED_STAGE, buildQueue, descGroups, suggestDesc, allocate, compare, statusSupported, stagePatch, returnNote,
   one, slList, norm } from '../core/udm_logic.js';
@@ -24,6 +25,7 @@ let previewData = null;                                  // allocation / estimat
 let caseData = null;                                     // what the extension read from the Case Tracker, by indent no.
 let dbLines = new Map();                                 // saved lines (udm_indent_item), key "indent_no|item_sno"
 let supplyData = null;                                   // supply details just read by the extension, by "po|sr"
+const flagKnown = new Set();                              // indents that ever had a Non-Concern decision (marked or unmarked)
 let flags = new Map();                                   // Non-Concern indents
 let subItems = null, subState = 'idle';                  // Shell sub-items that carry an indent number
 let dbState = 'idle';                                    // idle | loading | ok | missing | error
@@ -121,7 +123,7 @@ function fire() {
   const dates = Object.fromEntries(fwdIndents().filter(r => r.demand_date).map(r => [r.demand_no, r.demand_date]));
   const po = q => ({ po: q.po, date: q.date || '' });
   send('start', { pos: tasks.bills ? S.queue.map(po) : [], tasks, consignees: tasks.indent ? getCons() : [], casesAuto: tasks.indent && !!$('ub-t-case')?.checked, supply: sup, dates, skip: [...flags.keys()] });
-  $('ub-msg').textContent = 'Daily Sequence started. Complete login and the DSC PIN in the IREPS tab.';
+  $('ub-msg').textContent = 'Sequence fired. Complete login and the DSC PIN in the IREPS tab.';
 }
 
 function onRun(run) {
@@ -197,7 +199,7 @@ function render_matrix() {
       ask += `<fieldset data-po="${esc(res.po)}" data-name="${esc(rows[0].sub_item_name)}"><legend>${esc(rows[0].sub_item_name)} <small>· ${rows.length} row(s) · ${esc(res.po)}</small></legend>` +
         (rows[0].udm_po_desc ? `<div class="ub-warn">Saved description was not found in this PO.</div>` : '') +
         groups.map(g => radio('d' + id, g.key, esc(g.desc.slice(0, 110)), g.key === sug)).join('') +
-        `<button class="btn" data-act="mapdesc">Confirm description</button></fieldset>`;
+        `<button class="ub-b" data-act="mapdesc">Confirm description</button></fieldset>`;
     }
     for (const [k, rows] of mapped) {
       const g = groups.find(x => x.key === k);
@@ -206,7 +208,7 @@ function render_matrix() {
       for (const c of pending) {
         ask += `<fieldset data-po="${esc(res.po)}" data-ck="${esc(c.ck)}" data-key="${esc(k)}"><legend>UDM consignee ${esc(c.code)} <small>· received ${c.received} · ${esc(g.desc.slice(0, 50))}</small></legend>` +
           rows.map(r => radio('c' + res.po + k + c.ck, r.sub_item_id, `${esc(r.consignee_depot)} · qty ${esc(r.qty)}`, r.sub_item_id === c.suggest)).join('') +
-          `<button class="btn" data-act="assign">Confirm consignee</button></fieldset>`;
+          `<button class="ub-b" data-act="assign">Confirm consignee</button></fieldset>`;
       }
       for (const row of rows) {
         const a = by.get(row.sub_item_id);
@@ -227,12 +229,12 @@ function render_matrix() {
   }
   const th = '<tr><th>Field</th><th>Existing (Shell)</th><th>Updated (UDM)</th><th>Remark</th><th>Accept</th></tr>';
   const sections = PHASES.map((ph, n) => body[ph] ? `<div class="ub-phase" data-phase="${esc(ph)}"><h3>${n + 1} · ${esc(ph)} cases</h3>` +
-    `<table class="ub-t">${th}${body[ph]}</table><button class="btn" data-act="go" data-phase="${esc(ph)}">Propagate ${esc(ph)} cases</button></div>` : '').join('');
+    `<table class="ub-t">${th}${body[ph]}</table><button class="ub-b" data-act="go" data-phase="${esc(ph)}">Propagate ${esc(ph)} cases</button></div>` : '').join('');
   box.innerHTML = (ask ? `<h3>Confirm once, remembered after that</h3>${ask}` : '') +
     (sections ? `<h2>Existing (Shell) → Updated (UDM)</h2>${sections}` : '') +
     (quiet ? `<p>${quiet} sub-item(s) already match UDM.</p>` : '') +
     (waiting ? `<p>${waiting} sub-item(s) have no UDM line for their consignee yet.</p>` : '') +
-    (S.changes.length ? `<button class="btn" id="ub-go" data-act="go">Propagate all, in order (PO Issued → Item Delivered → CRN Generated → Bill Submitted)</button>` : '');
+    (S.changes.length ? `<button class="ub-b" id="ub-go" data-act="go">Propagate all, in order (PO Issued → Item Delivered → CRN Generated → Bill Submitted)</button>` : '');
 }
 
 // ---------- Indents tab ----------
@@ -244,16 +246,51 @@ function render_cons() {
   if (!box) return;
   box.innerHTML = '<b>Consignees pulled from Non-Stock Demands</b> ' +
     (getCons().map(c => `<span class="ub-chip">${esc(c.code)} ${esc(c.label)} <button data-act="delcons" data-code="${esc(c.code)}" title="Remove">×</button></span>`).join('') || '<i>none</i>') +
-    `<div class="ub-add"><input id="ub-c-code" placeholder="6-digit code" maxlength="6" size="10"> <input id="ub-c-label" placeholder="name (optional)" size="14"> <button class="btn" data-act="addcons">Add consignee</button></div>`;
+    `<div class="ub-add"><input id="ub-c-code" placeholder="6-digit code" maxlength="6" size="10"> <input id="ub-c-label" placeholder="name (optional)" size="14"> <button class="ub-b" data-act="addcons">Add consignee</button></div>`;
 }
+
+// ---- common helpers: keep the scroll position when a table is redrawn, the 5-second warning banner, Excel export ----
+function keepScroll(fn) {
+  const wrap = root?.querySelector('.ub-wrap');
+  const top = wrap ? wrap.scrollTop : 0;
+  const inner = new Map([...(root?.querySelectorAll('[data-sk]') || [])].map(e => [e.dataset.sk, [e.scrollTop, e.scrollLeft]]));
+  fn();
+  if (wrap) wrap.scrollTop = top;
+  inner.forEach((v, k) => { const e = root.querySelector(`[data-sk="${k}"]`); if (e) { e.scrollTop = v[0]; e.scrollLeft = v[1]; } });
+}
+let warnTimer = null;
+// every button that writes to the database in bulk waits 5 seconds behind this banner (Cancel stops it)
+let warnOnCancel = null;
+function warnThen(text, fn, onCancel) {
+  if (warnTimer) return showToast('Another action is waiting. Cancel it first.', 'error');
+  warnOnCancel = onCancel || null;
+  const b = $('ub-banner');
+  let n = 5;
+  const paint = () => { b.innerHTML = `<div class="ub-banner danger"><b>Writing to the database in ${n} s</b> · ${esc(text)} <button class="ub-b" data-act="warncancel">Cancel</button></div>`; };
+  paint();
+  warnTimer = setInterval(() => {
+    n--;
+    if (n > 0) return paint();
+    clearInterval(warnTimer); warnTimer = null; b.innerHTML = '';
+    fn();
+  }, 1000);
+}
+function warnCancel() {
+  if (warnTimer) { clearInterval(warnTimer); warnTimer = null; }
+  if (warnOnCancel) { warnOnCancel(); warnOnCancel = null; }
+  $('ub-banner').innerHTML = '<div class="ub-banner warn">Cancelled. Nothing was written.</div>';
+  setTimeout(() => { if (!warnTimer) $('ub-banner').innerHTML = ''; }, 3000);
+}
+const fileStamp = () => { const d = new Date(), z = n => String(n).padStart(2, '0'); return `${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}`; };
+const num = v => { const n = Number(String(v ?? '').replace(/,/g, '')); return String(v ?? '').trim() !== '' && Number.isFinite(n) ? n : (v ?? ''); };
 
 function render_indent() {
   const box = $('ub-ind');
   if (!box) return;
   const d = indentData, all = d?.rows || [], rows = all.filter(r => !isForwarded(r));
-  $('ub-ind-n').textContent = rows.length ? `(${rows.length})` : '';
+  $('ub-ind-n').textContent = rows.length ? rows.length : '';
   if (!all.length && !d?.per?.length) {
-    box.innerHTML = '<p>No indent list yet. Tick "Indent list" on the Daily Sequence tab and fire it.</p>';
+    box.innerHTML = '<p class="ub-note">No indent list yet. Tick "Indent list" on the Daily Sequence tab and press Fire Sequence.</p>';
     return;
   }
   const status = new Map();
@@ -262,11 +299,11 @@ function render_indent() {
   const per = (d.per || []).map(x => `${esc(x.label || x.code)}: ${x.error ? `<span class="ub-warn">${esc(x.error)}</span>` : x.count}`).join(' · ');
   const cons = new Map();
   rows.forEach(r => cons.set(r.cons, r.cons_label || ''));
-  box.innerHTML = `<p>Pulled ${d.at ? new Date(d.at).toLocaleString('en-IN') : ''} · ${per}<br><small>${all.length - rows.length} indent(s) "Demand Approved &amp; Forwarded" are in the Forwarded tab.</small></p>` +
+  keepScroll(() => { box.innerHTML = `<p class="ub-note">Pulled ${d.at ? new Date(d.at).toLocaleString('en-IN') : ''} · ${per}<br><small>${all.length - rows.length} indent(s) "Demand Approved &amp; Forwarded" are in the Forwarded tab.</small></p>` +
     `<div class="ub-filters"><label>Consignee <select id="ub-f-cons">${opt('', 'All', IF.cons)}${[...cons].map(([c, l]) => opt(c, `${c} ${l}`, IF.cons)).join('')}</select></label> ` +
     `<label>Status <select id="ub-f-status">${opt('', 'All', IF.status)}${[...status].sort().map(([s, n]) => opt(s, `${s} (${n})`, IF.status)).join('')}</select></label> ` +
-    `<label>Search <input id="ub-f-q" value="${esc(IF.q)}" placeholder="indent no, item"></label></div><div id="ub-ind-table"></div>`;
-  render_indent_rows();
+    `<label>Search <input id="ub-f-q" value="${esc(IF.q)}" placeholder="indent no, item"></label></div><div class="ub-listbar" id="ub-ind-bar"></div><div id="ub-ind-table"></div>`;
+  render_indent_rows(); });
 }
 
 const byDateDesc = (a, b) => String(b.demand_date).localeCompare(String(a.demand_date)) || String(b.demand_no).localeCompare(String(a.demand_no));
@@ -279,18 +316,27 @@ const indFiltered = () => {
 // allocation / estimate of an indent as read from View NS Demand
 const pvOf = no => { const p = previewData?.items?.[no]; return p && !p.error ? { al: [...new Set((p.items || []).map(x => x.label).filter(Boolean))].join(' | '), tip: [...new Set((p.items || []).map(x => x.text))].join(' | '), h: p.header || {} } : null; };
 
+const indExportRows = list => list.map((r, i) => { const v = pvOf(r.demand_no); return [i + 1, r.cons + ' ' + (r.cons_label || ''), r.demand_no, dmyFmt(r.demand_date), r.item, num(r.value), r.status_full || r.status,
+  v?.al || '', v?.h.estimate_no || '', v?.h.estimate_date ? dmyFmt(v.h.estimate_date) : '', v?.h.estimate_item_no || '']; });
 function render_indent_rows() {
   const box = $('ub-ind-table');
   if (!box || !indentData) return;
   const list = indFiltered();
   const pvn = previewTargets(false, 'ind').length;
   const shown = list.slice(0, IF.show);
-  box.innerHTML = `<p>${list.length} indent(s) <button class="btn" data-act="ipreview" ${pvn ? '' : 'disabled'} title="Reads View NS Demand of the indents listed here (the filters apply): allocation and sanctioned estimate">Get indent details (${pvn})</button> <button class="btn" data-act="ipreviewall" ${list.some(r => r.key) ? '' : 'disabled'}>Re-read all listed</button></p>` + (shown.length ?
-    `<table class="ub-t"><tr><th>Sl No.</th><th>Indent No.</th><th>Indent Date</th><th>Item Details</th><th>Total Cost ₹</th><th>Status</th><th>Allocation</th><th>Estimate No</th><th>Estimate date</th><th>Estimate Sl No</th></tr>` +
-    shown.map((r, i) => { const v = pvOf(r.demand_no); return `<tr><td>${i + 1}</td><td>${esc(r.demand_no)}</td><td>${esc(dmyFmt(r.demand_date))}</td><td>${esc(cut(r.item, 75))}</td>` +
-      `<td style="text-align:right">${esc(money(r.value))}</td><td title="${esc(r.status_full || '')}">${esc(r.status)}</td>` +
-      (v ? `<td title="${esc(v.tip)}">${esc(v.al)}</td><td>${esc(v.h.estimate_no)}</td><td>${esc(v.h.estimate_date ? dmyFmt(v.h.estimate_date) : '')}</td><td>${esc(v.h.estimate_item_no)}</td>` : '<td></td><td></td><td></td><td></td>') + '</tr>'; }).join('') + '</table>' : '') +
-    (list.length > shown.length ? `<button class="btn" data-act="more">Show more (${list.length - shown.length} left)</button>` : '');
+  const bar = $('ub-ind-bar');
+  if (bar) bar.innerHTML = `<span class="ub-count"><b>${list.length}</b> indent(s)</span><span class="ub-grow"></span>` +
+    `<button class="ub-b" data-act="ipreview" ${pvn ? '' : 'disabled'} title="Reads View NS Demand of the indents listed here (the filters apply): allocation and sanctioned estimate">Get indent details (${pvn})</button>` +
+    `<button class="ub-b" data-act="ipreviewall" ${list.some(r => r.key) ? '' : 'disabled'}>Re-read all listed</button>` +
+    `<button class="ub-b" data-act="xlsind" ${list.length ? '' : 'disabled'}>Download Excel</button>`;
+  keepScroll(() => {
+    box.innerHTML = shown.length ?
+      `<div class="ub-scroll" data-sk="ind"><table class="ub-t"><thead><tr><th>Sl No.</th><th>Indent No.</th><th>Indent Date</th><th>Item Details</th><th>Total Cost ₹</th><th>Status</th><th>Allocation</th><th>Estimate No</th><th>Estimate date</th><th>Estimate Sl No</th></tr></thead><tbody>` +
+      shown.map((r, i) => { const v = pvOf(r.demand_no); return `<tr><td>${i + 1}</td><td>${esc(r.demand_no)}</td><td>${esc(dmyFmt(r.demand_date))}</td><td>${esc(cut(r.item, 75))}</td>` +
+        `<td class="r">${esc(money(r.value))}</td><td title="${esc(r.status_full || '')}">${esc(r.status)}</td>` +
+        (v ? `<td title="${esc(v.tip)}">${esc(v.al)}</td><td>${esc(v.h.estimate_no)}</td><td>${esc(v.h.estimate_date ? dmyFmt(v.h.estimate_date) : '')}</td><td>${esc(v.h.estimate_item_no)}</td>` : '<td></td><td></td><td></td><td></td>') + '</tr>'; }).join('') + '</tbody></table></div>' +
+      (list.length > shown.length ? `<button class="ub-b" data-act="more">Show more (${list.length - shown.length} left)</button>` : '') : '<p class="ub-note">No indents match the filters.</p>';
+  });
 }
 
 // ---------- Forwarded tab: indents "Demand Approved & Forwarded", followed through the Case Tracker ----------
@@ -397,6 +443,7 @@ async function loadDb() {
     dbLines = new Map(got.map(l => [lineKey(l), l]));
     const fl = await nxFetch('udm_indent_flag?select=indent_no,non_concern&limit=5000');
     flags = new Map((fl || []).filter(x => x.non_concern).map(x => [x.indent_no, true]));
+    (fl || []).forEach(x => flagKnown.add(x.indent_no));
     dbState = 'ok';
     dirty();
     got.forEach(l => { if (l.fetched_at) savedAt.set(l.indent_no, `${Date.parse(l.fetched_at)}|${got.filter(x => x.indent_no === l.indent_no && x.supply_at).map(x => x.supply_at).sort().pop() || ''}`); });
@@ -494,9 +541,32 @@ async function confirmAllSuggested() {
   catch (e) { showToast('Could not save: ' + e.message, 'error'); }
   render_forwarded();
 }
+// an indent whose allocation (View NS Demand) is Revenue is not followed: marked Non-Concern by default, once, unless it was ever decided by hand
+let revTimer = null;
+const revSkip = new Set();
+async function setConcernMany(nos, note) {
+  try {
+    await nxFetch('udm_indent_flag?on_conflict=indent_no', { method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal', body: nos.map(no => ({ indent_no: no, non_concern: true, note, updated_at: new Date().toISOString() })) });
+    nos.forEach(no => { flags.set(no, true); flagKnown.add(no); });
+    showToast(`${nos.length} Revenue indent(s) marked Non-Concern`, 'success');
+  } catch (e) { showToast('Could not save: ' + e.message, 'error'); }
+  render_forwarded(); render_indent_rows();
+}
+function scheduleRevenue() {
+  clearTimeout(revTimer);
+  revTimer = setTimeout(async () => {
+    if (S?.run?.active || warnTimer) return;
+    if (dbState !== 'ok') { if (dbState === 'loading') return; await loadDb(); if (dbState !== 'ok') return; }
+    const nos = Object.entries(previewData?.items || {}).filter(([no, p]) => p && !p.error && p.items?.length && p.items.every(x => /^revenue/i.test(x.alloc_type || '')) &&
+      !flags.has(no) && !flagKnown.has(no) && !revSkip.has(no)).map(([no]) => no);
+    if (!nos.length) return;
+    warnThen(`mark ${nos.length} indent(s) with Revenue allocation as Non-Concern (you can untick them later)`, () => setConcernMany(nos, 'Revenue allocation (auto)'), () => nos.forEach(n => revSkip.add(n)));
+  }, 2500);
+}
 async function setConcern(no, nonConcern) {
   try {
     await nxFetch('udm_indent_flag?on_conflict=indent_no', { method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal', body: [{ indent_no: no, non_concern: nonConcern, updated_at: new Date().toISOString() }] });
+    flagKnown.add(no);
     if (nonConcern) flags.set(no, true); else flags.delete(no);
   } catch (e) { showToast('Could not save: ' + e.message, 'error'); }
   render_forwarded();
@@ -563,9 +633,9 @@ const setHidden = set => { try { localStorage.setItem(HID_KEY, JSON.stringify([.
 
 function colMenu() {
   const hid = getHidden();
-  return `<details class="ub-cols" style="display:inline-block;position:relative"><summary class="btn" style="display:inline-block">Columns</summary><div style="position:absolute;z-index:5;background:var(--bg,#fff);border:1px solid #8885;padding:8px;min-width:190px;max-height:60vh;overflow:auto">` +
+  return `<details class="ub-cols" style="display:inline-block;position:relative"><summary class="ub-b" style="display:inline-block">Columns</summary><div style="position:absolute;z-index:5;background:var(--bg,#fff);border:1px solid #8885;padding:8px;min-width:190px;max-height:60vh;overflow:auto">` +
     FCOLS.map(c => `<label style="display:block"><input type="checkbox" data-act="fcol" value="${c.id}" ${c.m || !hid.has(c.id) ? 'checked' : ''} ${c.m ? 'disabled' : ''}> ${esc(c.label)}${c.m ? ' <small>(always shown)</small>' : ''}</label>`).join('') +
-    `<button class="btn" data-act="fcolall" style="margin-top:6px">Show all</button></div></details>`;
+    `<button class="ub-b" data-act="fcolall" style="margin-top:6px">Show all</button></div></details>`;
 }
 
 function render_forwarded() {
@@ -573,30 +643,38 @@ function render_forwarded() {
   const box = $('ub-fwd');
   if (!box) return;
   const all = fwdIndents();
-  $('ub-fwd-n').textContent = all.length ? `(${all.length})` : '';
-  if (!all.length) { box.innerHTML = '<p>No forwarded indents yet. Pull the indent list first (Daily Sequence tab).</p>'; return; }
+  $('ub-fwd-n').textContent = all.length ? all.length : '';
+  if (!all.length) { box.innerHTML = '<p class="ub-note">No forwarded indents yet. Pull the indent list first (Daily Sequence tab, then Fire Sequence).</p>'; return; }
   const lines = fwdRows();
   const pend = pendingCases(false).length, un = unsaved().length, tg = supplyTargets().length, pvn = previewTargets(false).length;
   const sugg = lines.filter(l => !l.sub_item_id && l.item_sno && suggest(l).pick).length;
   const errs = new Map();
   lines.forEach(l => l.fetch_error && errs.set(l.fetch_error, (errs.get(l.fetch_error) || 0) + 1));
-  const errNote = errs.size ? `<p class="ub-warn">Case history errors: ${[...errs].slice(0, 3).map(([m, n]) => `${esc(String(m).slice(0, 200))} (${n})`).join(' | ')}</p>` : '';
-  const hint = errNote + (dbState === 'missing' ? `<p class="ub-warn">Setup needed: run <code>sql/udm_indent.sql</code>, <code>sql/udm_indent_v2.sql</code> and <code>sql/udm_indent_v3.sql</code> in Supabase, then press Reload saved.</p>`
-    : dbState === 'error' ? '<p class="ub-warn">Could not read saved lines from the database.</p>' : dbState === 'loading' ? '<p>Reading saved lines…</p>' : '') +
-    (subState === 'error' ? '<p class="ub-warn">Could not read Shell sub-items for matching.</p>' : subState === 'loading' ? '<p>Reading Shell sub-items…</p>' : '');
+  const errNote = errs.size ? `<p class="ub-banner warn">Case history errors: ${[...errs].slice(0, 3).map(([m, n]) => `${esc(String(m).slice(0, 200))} (${n})`).join(' | ')}</p>` : '';
+  const hint = errNote + (dbState === 'missing' ? `<p class="ub-banner warn">Setup needed: run <code>sql/udm_indent.sql</code>, <code>sql/udm_indent_v2.sql</code> and <code>sql/udm_indent_v3.sql</code> in Supabase, then press Reload saved.</p>`
+    : dbState === 'error' ? '<p class="ub-banner warn">Could not read saved lines from the database.</p>' : dbState === 'loading' ? '<p class="ub-banner">Reading saved lines…</p>' : '') +
+    (subState === 'error' ? '<p class="ub-banner warn">Could not read Shell sub-items for matching.</p>' : subState === 'loading' ? '<p class="ub-banner">Reading Shell sub-items…</p>' : '');
   const cons = new Map();
   lines.forEach(l => cons.set(l.consignee_code, l.consignee_name || ''));
   const opt = (v, t, cur) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(t)}</option>`;
-  box.innerHTML = `<div class="ub-bar"><button class="btn" data-act="fetchcases">Fetch case history (${pend})</button> ` +
-    `<button class="btn" data-act="fetchall">Refresh all</button> <button class="btn" data-act="fetchpreview" ${pvn ? '' : 'disabled'} title="Reads View NS Demand of each indent: allocation and sanctioned estimate">Get indent details (${pvn})</button> <button class="btn" data-act="fetchpreviewall" title="Read the View Demand page of every concerned indent again">Re-read all</button>  <button class="btn" data-act="fetchsupply" ${tg ? '' : 'disabled'}>Supply details only (${tg} PO line(s))</button> ` +
-    `<button class="btn" data-act="matchall" ${sugg ? '' : 'disabled'}>Confirm suggested matches (${sugg})</button> ` +
-    `<button class="btn" data-act="savecases" ${un ? '' : 'disabled'}>Save to database (${un})</button> <button class="btn" data-act="reloaddb">Reload saved</button></div>${hint}<div id="ub-fwd-prog"></div>` +
-    `<div class="ub-filters"><label>Consignee <select id="ub-g-cons">${opt('', 'All', FF.cons)}${[...cons].filter(([c]) => c).map(([c, l]) => opt(c, `${c} ${l.split(',')[0]}`, FF.cons)).join('')}</select></label> ` +
-    `<label>Stage <select id="ub-g-stage">${opt('', 'All', FF.stage)}${STAGES.map(s => opt(s, `${s} (${lines.filter(l => stageOf(l) === s).length})`, FF.stage)).join('')}</select></label> ` +
-    `<label>Show <select id="ub-g-con">${opt('active', 'Concerned indents', FF.con)}${opt('non', 'Non-Concern indents', FF.con)}${opt('all', 'All', FF.con)}</select></label> ` +
-    `<label>Match <select id="ub-g-match">${opt('', 'All', FF.match)}${opt('no', 'Not matched', FF.match)}${opt('yes', 'Matched', FF.match)}${opt('over', 'Game over', FF.match)}</select></label> ` +
-    ` ${colMenu()} <label>Search <input id="ub-g-q" value="${esc(FF.q)}" placeholder="indent, item, case, tender, PO, firm, sub-item"></label></div><div id="ub-fwd-table"></div>`;
-  render_forwarded_rows();
+  keepScroll(() => { box.innerHTML = `<div class="ub-toolbar">` +
+    `<div class="ub-group"><div class="ub-glabel">Fetch from IREPS</div>` +
+    `<button class="ub-b" data-act="fetchcases">Fetch case history (${pend})</button>` +
+    `<button class="ub-b" data-act="fetchpreview" ${pvn ? '' : 'disabled'} title="Reads View NS Demand of each indent: allocation and sanctioned estimate">Get indent details (${pvn})</button>` +
+    `<button class="ub-b" data-act="fetchsupply" ${tg ? '' : 'disabled'}>Supply details (${tg} PO line(s))</button>` +
+    `<button class="ub-b ghost" data-act="fetchall" title="Read the case history of every concerned indent again">Re-read case history</button>` +
+    `<button class="ub-b ghost" data-act="fetchpreviewall" title="Read the View Demand page of every concerned indent again">Re-read indent details</button></div>` +
+    `<div class="ub-group"><div class="ub-glabel">Match and save</div>` +
+    `<button class="ub-b" data-act="matchall" ${sugg ? '' : 'disabled'}>Confirm suggested matches (${sugg})</button>` +
+    `<button class="ub-b save" data-act="savecases" ${un ? '' : 'disabled'}>Save to database (${un})</button>` +
+    `<button class="ub-b ghost" data-act="reloaddb">Reload saved</button></div></div>${hint}` +
+    `<div class="ub-filters"><label>Consignee <select id="ub-g-cons">${opt('', 'All', FF.cons)}${[...cons].filter(([c]) => c).map(([c, l]) => opt(c, `${c} ${l.split(',')[0]}`, FF.cons)).join('')}</select></label>` +
+    `<label>Stage <select id="ub-g-stage">${opt('', 'All', FF.stage)}${STAGES.map(s => opt(s, `${s} (${lines.filter(l => stageOf(l) === s).length})`, FF.stage)).join('')}</select></label>` +
+    `<label>Show <select id="ub-g-con">${opt('active', 'Concerned indents', FF.con)}${opt('non', 'Non-Concern indents', FF.con)}${opt('all', 'All', FF.con)}</select></label>` +
+    `<label>Match <select id="ub-g-match">${opt('', 'All', FF.match)}${opt('no', 'Not matched', FF.match)}${opt('yes', 'Matched', FF.match)}${opt('over', 'Game over', FF.match)}</select></label>` +
+    `<label>Search <input type="text" id="ub-g-q" value="${esc(FF.q)}" placeholder="indent, item, case, tender, PO, firm, sub-item"></label></div>` +
+    `<div class="ub-listbar"><span class="ub-count" id="ub-fwd-count"></span><span class="ub-grow"></span>${colMenu()}<button class="ub-b" data-act="xlsfwd">Download Excel</button></div><div id="ub-fwd-table"></div>`;
+  render_forwarded_rows(); });
 }
 
 function render_forwarded_rows() {
@@ -611,26 +689,30 @@ function render_forwarded_rows() {
   const shown = list.slice(0, FF.show);
   const hidden = getHidden(), vis = FCOLS.filter(c => c.m || !hidden.has(c.id));
   const head = vis.map(c => c.h.map(x => `<th>${x}</th>`).join('')).join('');
-  box.innerHTML = `<p>${list.length} line(s)</p>` + (shown.length ?
-    `<div style="overflow:auto;max-height:75vh"><table class="ub-t" style="font-size:12px"><tr>${head}</tr>` +
-    shown.map((l, i) => `<tr${concern(l.indent_no) ? '' : ' style="opacity:.55"'}>` + vis.map(c => c.td(l, i)).join('') + '</tr>').join('') + '</table></div>' : '') +
-    (list.length > shown.length ? `<button class="btn" data-act="morefwd">Show more (${list.length - shown.length} left)</button>` : '');
+  const cnt = $('ub-fwd-count'); if (cnt) cnt.innerHTML = `<b>${list.length}</b> line(s)`;
+  keepScroll(() => {
+    box.innerHTML = shown.length ?
+      `<div class="ub-scroll" data-sk="fwd"><table class="ub-t"><thead><tr>${head}</tr></thead><tbody>` +
+      shown.map((l, i) => `<tr${concern(l.indent_no) ? '' : ' class="ub-dim"'}>` + vis.map(c => c.td(l, i)).join('') + '</tr>').join('') + '</tbody></table></div>' +
+      (list.length > shown.length ? `<button class="ub-b" data-act="morefwd">Show more (${list.length - shown.length} left)</button>` : '') : '<p class="ub-note">No lines match the filters.</p>';
+  });
+  S.fwdList = list;
 }
 const matchHtml = l => {
   if (!l.item_sno) return '<td colspan="2"></td>';
   if (l.sub_item_id) return `<td>${esc(l.sub_item_id)}${l.game_over ? ' <b title="Bill passed: nothing more to follow">game over</b>' : ''}</td><td title="matched ${esc(fdate(l.matched_at))} · ${esc(l.match_basis)}">${esc(l.sub_item_name)} ` +
-    (l.game_over ? '' : `<button class="btn" data-act="unmatch" data-key="${esc(lineKey(l))}" title="Unfreeze this match">✕</button>`) + '</td>';
+    (l.game_over ? '' : `<button class="ub-b" data-act="unmatch" data-key="${esc(lineKey(l))}" title="Unfreeze this match">✕</button>`) + '</td>';
   if (subState !== 'ok') return '<td colspan="2"><small>' + (subState === 'loading' ? 'reading sub-items…' : '—') + '</small></td>';
   const s = suggest(l);
   if (!s.list.length) return '<td colspan="2"><small>no sub-item with this indent no.</small></td>';
   return `<td colspan="2"><select data-key="${esc(lineKey(l))}" data-basis="${esc(s.basis)}"><option value="">— choose —</option>` +
     s.list.map(x => `<option value="${esc(x.sub_item_id)}" ${s.pick && String(s.pick.sub_item_id) === String(x.sub_item_id) ? 'selected' : ''}>${esc(x.sub_item_id)} · ${esc(cut(x.sub_item_name, 40))} · ${esc(x.consignee_depot || '')} · ${esc(x.qty)} · ${esc(x.status)}</option>`).join('') +
-    `</select> <button class="btn" data-act="match">Match</button></td>`;
+    `</select> <button class="ub-b" data-act="match">Match</button></td>`;
 };
 const pickerHtml = l => { const unresolved = !l.po_no && l.po_count > 0;
   return (l.candidates?.length > 1 && !l.sub_item_id) ? `<details><summary>${unresolved ? `choose PO line (${l.candidates.length})` : 'change / split'}</summary>` +
     l.candidates.map(c => `<label style="display:block"><input type="checkbox" value="${esc(c.no)}|${esc(c.sr)}" ${c.no === l.po_no && c.sr === l.po_sr_no ? 'checked' : ''}> ${esc(c.no)} / ${esc(c.sr)} · ₹${esc(money(c.value))} · ${esc(cut(c.firm, 20))}${/cancel/i.test(c.status || '') ? ' · cancelled' : ''}</label>`).join('') +
-    `<button class="btn" data-act="usepo" data-ind="${esc(l.indent_no)}" data-item="${l.item_sno}">Use selected</button></details>` : ''; };
+    `<button class="ub-b" data-act="usepo" data-ind="${esc(l.indent_no)}" data-item="${l.item_sno}">Use selected</button></details>` : ''; };
 // every column of the Forwarded table. m = mandatory (cannot be hidden)
 const FCOLS = [
   { id: 'sl', m: 1, label: 'Sl', h: ['Sl'], td: (l, i) => `<td>${i + 1}</td>` },
@@ -660,6 +742,24 @@ const FCOLS = [
   { id: 'match', m: 1, label: 'Sub-item ID / name', h: ['Sub-item ID', 'Sub-item name'], td: l => matchHtml(l) },
   { id: 'nc', m: 1, label: 'Non-concern', h: ['Non-concern'], td: l => `<td><input type="checkbox" data-act="concern" data-ind="${esc(l.indent_no)}" ${concern(l.indent_no) ? '' : 'checked'} title="Skip this indent for fetching and updating"></td>` },
 ];
+const FX = {
+  sl: (l, i) => i + 1, indent: l => l.indent_no, part: l => (l.item_sno || '') + (l.split_no ? '.' + l.split_no : ''), idate: l => fdate(l.indent_date),
+  cons: l => `${l.consignee_code} ${String(l.consignee_name || '').split(',')[0]}`.trim(), item: l => `${l.pl_code || ''} ${l.description || ''}`.trim(), qty: l => l.qty_text,
+  value: l => num(l.value), alloc: l => l.allocation, estno: l => l.est_no, estdt: l => fdate(l.est_date), estsl: l => l.est_item_no, case: l => l.case_no,
+  prop: l => [l.proposal_no, l.proposal_date ? fdate(l.proposal_date) : ''].filter(Boolean).join(' '), tend: l => [l.tender_no, l.tender_closing_date ? 'closes ' + fdate(l.tender_closing_date) : ''].filter(Boolean).join(' '),
+  po: l => l.po_no ? `${l.po_no} / ${l.po_sr_no}` : '', podt: l => fdate(l.po_date), firm: l => l.po_firm, poamt: l => num(l.po_value), dp: l => fdate(isoDp(l.po_delivery_period)),
+  postat: l => l.po_status, stage: l => stageOf(l), ma: l => l.ma_text, dpext: l => fdate(l.dp_ext), match: l => [l.sub_item_id || '', l.sub_item_name || ''], nc: l => concern(l.indent_no) ? '' : 'Non-Concern',
+};
+function exportForwarded() {
+  const list = S.fwdList || [], hidden = getHidden(), vis = FCOLS.filter(c => c.m || !hidden.has(c.id));
+  const headers = vis.flatMap(c => c.h);
+  const rows = list.map((l, i) => vis.flatMap(c => { const v = FX[c.id](l, i); return Array.isArray(v) ? v : [v]; }));
+  downloadXlsx(`UDM-BOT_Forwarded_${fileStamp()}.xlsx`, 'Forwarded', headers, rows);
+}
+function exportIndents() {
+  const list = indFiltered();
+  downloadXlsx(`UDM-BOT_Indents_${fileStamp()}.xlsx`, 'Indents', ['Sl No', 'Consignee', 'Indent No', 'Indent Date', 'Item Details', 'Total Cost', 'Status', 'Allocation', 'Estimate No', 'Estimate date', 'Estimate Sl No'], indExportRows(list));
+}
 const fdate = x => x ? dmyFmt(String(x).slice(0, 10)) : '';
 // the PO delivery period is a date when IREPS gives one
 const isoDp = x => (/^\d{4}-\d\d-\d\d/.test(String(x || '')) ? String(x).slice(0, 10) : '');
@@ -805,7 +905,9 @@ async function propagate(phase) {
   const picked = [...scope.querySelectorAll('input[data-i]:checked')].map(i => S.changes[i.dataset.i])
     .sort((x, y) => order(x.phase) - order(y.phase));  // PO Issued first, Bill Submitted last
   if (!picked.length) return showToast('Nothing is ticked', 'error');
-  if (!confirm(`Write ${picked.length} change(s) to the database?`)) return;
+  warnThen(`write ${picked.length} change(s) to the Shell tables`, () => runPropagate(picked));
+}
+async function runPropagate(picked) {
   root.querySelectorAll('[data-act=go]').forEach(b => { b.disabled = true; });
   $('ub-log').innerHTML = '';
   const log = t => $('ub-log').insertAdjacentHTML('beforeend', `<div>${esc(t)}</div>`);
@@ -827,32 +929,60 @@ export async function render(container) {
   if (!renderAuthGate(container, 'page:udm_bot', () => { if (!container.querySelector('.ub-wrap')) render(container); })) return;
   container.innerHTML = `
     <style>
-      .ub-wrap{padding:20px;height:100%;overflow:auto;box-sizing:border-box;font-family:var(--font-body);color:var(--text-primary);}
+      .ub-wrap{padding:20px;height:100%;overflow:auto;box-sizing:border-box;font-family:var(--font-body);color:var(--text-primary);font-size:13px;}
       .ub-title{font-family:var(--font-display);font-weight:700;font-size:20px;letter-spacing:2px;color:var(--accent-cyan);}
-      .ub-t{border-collapse:collapse;margin-top:12px;font-size:12px;} .ub-t td,.ub-t th{border:1px solid var(--border);padding:5px 10px;text-align:left;}
-      .ub-head td{background:var(--bg-card);font-weight:600;} .ub-warn{color:var(--accent-gold);}
+      /* tabs: a flat strip with an underline; buttons below are boxed, so the two never look alike */
+      .ub-tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);margin:12px 0 0;}
+      .ub-tab{background:none;border:0;border-bottom:3px solid transparent;margin-bottom:-1px;padding:10px 18px;font:700 14px var(--font-display);letter-spacing:1.5px;text-transform:uppercase;color:var(--text-secondary,#8d99a8);cursor:pointer;}
+      .ub-tab:hover{color:var(--text-primary);} .ub-tab.on{color:var(--accent-cyan);border-bottom-color:var(--accent-cyan);}
+      .ub-badge{display:inline-block;min-width:24px;box-sizing:border-box;padding:2px 8px;margin-left:8px;border-radius:11px;background:var(--bg-card);border:1px solid var(--border);font:600 11px var(--font-body);letter-spacing:0;text-align:center;}
+      .ub-badge:empty{display:none;}
+      /* one status zone under the tabs: the countdown banner and the messages of the scripts; stays visible while the table scrolls */
+      #ub-status{position:sticky;top:-20px;z-index:20;margin:0 -20px;padding:10px 20px 4px;background:var(--bg-dark,#0b0f14);max-height:34vh;overflow:auto;}
+      .ub-banner{box-sizing:border-box;margin:6px 0;padding:8px 12px;border:1px solid var(--border);border-left:4px solid var(--accent-cyan);background:var(--bg-card);font-size:13px;line-height:1.4;}
+      .ub-banner.warn,p.ub-banner.warn{border-left-color:var(--accent-gold);} .ub-banner.danger{border-left-color:#e5534b;}
+      #ub-msg:empty{display:none;} #ub-msg pre{white-space:pre-wrap;font-size:11px;}
+      .ub-banner .ub-b{margin:0 0 0 10px;padding:3px 10px;}
+      .ub-note{margin:8px 0;font-size:12px;color:var(--text-secondary,#8d99a8);} .ub-warn{color:var(--accent-gold);}
+      .ub-h,.ub-wrap h2,.ub-wrap h3{font:700 13px var(--font-display);letter-spacing:1.5px;text-transform:uppercase;margin:18px 0 6px;color:var(--text-primary);}
+      /* buttons: outlined = action, filled = the main action, gold = writes to the database, dashed = repeat / refresh */
+      .ub-b{font:600 12px var(--font-body);letter-spacing:.5px;padding:6px 12px;margin:0;background:transparent;color:var(--accent-cyan);border:1px solid var(--accent-cyan);cursor:pointer;white-space:nowrap;}
+      .ub-b:hover:not(:disabled){background:var(--bg-card);} .ub-b:disabled{opacity:.4;cursor:default;}
+      .ub-b.primary{background:var(--accent-cyan);color:var(--bg-dark,#0b0f14);font-weight:700;padding:8px 18px;} .ub-b.save{color:var(--accent-gold);border-color:var(--accent-gold);}
+      .ub-b.ghost{color:var(--text-secondary,#8d99a8);border:1px dashed var(--border);}
+      .ub-toolbar{display:flex;flex-wrap:wrap;gap:14px;margin:12px 0;} .ub-group{border:1px solid var(--border);padding:8px 10px 10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;max-width:100%;}
+      .ub-glabel{flex:0 0 100%;font:700 10px var(--font-display);letter-spacing:1.5px;text-transform:uppercase;color:var(--text-secondary,#8d99a8);}
+      .ub-filters{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;margin:10px 0;} .ub-filters label{display:flex;gap:6px;align-items:center;font-size:12px;}
+      .ub-wrap select,.ub-wrap input[type=text]{height:28px;box-sizing:border-box;font:12px var(--font-body);padding:0 6px;}
+      .ub-listbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0 6px;} .ub-grow{flex:1;} .ub-count{font-size:12px;}
+      .ub-cols>div{box-shadow:0 4px 14px #0008;} .ub-cols>summary{list-style:none;} .ub-cols>summary::-webkit-details-marker{display:none;}
+      .ub-scroll{overflow:auto;max-height:68vh;border:1px solid var(--border);}
+      .ub-t{border-collapse:separate;border-spacing:0;font-size:12px;width:100%;} .ub-t td,.ub-t th{border-right:1px solid var(--border);border-bottom:1px solid var(--border);padding:5px 10px;text-align:left;vertical-align:top;}
+      .ub-t th{position:sticky;top:0;z-index:2;background:var(--bg-card);font:700 11px var(--font-display);letter-spacing:1px;text-transform:uppercase;white-space:nowrap;} .ub-t td.r{text-align:right;}
+      .ub-wrap > #ub-tab-seq > .ub-t{width:auto;} tr.ub-dim{opacity:.55;}
       .ub-wrap fieldset{border:1px solid var(--border);margin:8px 0;padding:8px 12px;font-size:12px;} .ub-wrap fieldset label{display:block;margin:3px 0;}
-      .ub-tabs{margin:8px 0;} .ub-tab.on{outline:2px solid var(--accent-cyan);} .ub-tasks label{display:block;font-size:12px;margin:4px 0;}
-      .ub-chip{display:inline-block;border:1px solid var(--border);border-radius:10px;padding:2px 8px;margin:2px 4px;font-size:12px;} .ub-chip button{background:none;border:0;color:var(--accent-gold);cursor:pointer;}
-      .ub-add,.ub-filters{margin:10px 0;font-size:12px;} .ub-filters label{margin-right:14px;}
-      .ub-wrap .btn{margin:10px 8px 0 0;} #ub-log{font:11px monospace;margin-top:12px;} #ub-msg{margin:10px 0;font-size:13px;}
+      .ub-card{border:1px solid var(--border);padding:8px 12px;margin:8px 0;} .ub-tasks label{display:block;font-size:12px;margin:4px 0;}
+      .ub-chip{display:inline-block;border:1px solid var(--border);border-radius:11px;padding:2px 8px;margin:2px 4px;font-size:12px;} .ub-chip button{background:none;border:0;color:var(--accent-gold);cursor:pointer;}
+      .ub-add{margin:10px 0;font-size:12px;} #ub-log{font:11px monospace;margin-top:12px;}
     </style>
     <div class="ub-wrap">
       <div class="ub-title">UDM-BOT</div>
-      <div id="ub-msg"></div>
-      <div class="ub-tabs"><button class="btn ub-tab on" data-act="tab" data-tab="seq">Daily Sequence</button>
-        <button class="btn ub-tab" data-act="tab" data-tab="ind">Indents <span id="ub-ind-n"></span></button>
-        <button class="btn ub-tab" data-act="tab" data-tab="fwd">Forwarded <span id="ub-fwd-n"></span></button></div>
+      <div class="ub-tabs"><button class="ub-tab on" data-act="tab" data-tab="seq">Daily Sequence</button>
+        <button class="ub-tab" data-act="tab" data-tab="ind">Indents<span class="ub-badge" id="ub-ind-n"></span></button>
+        <button class="ub-tab" data-act="tab" data-tab="fwd">Forwarded<span class="ub-badge" id="ub-fwd-n"></span></button></div>
+      <div id="ub-status"><div id="ub-banner"></div><div id="ub-msg" class="ub-banner"></div></div>
       <div id="ub-tab-seq">
-        <div class="ub-tasks"><label><input type="checkbox" id="ub-t-ind" checked> Indent list (Non-Stock Demands, last 180 days)</label>
+        <div class="ub-h">What to run</div>
+        <div class="ub-card ub-tasks"><label><input type="checkbox" id="ub-t-ind" checked> Indent list (Non-Stock Demands, last 180 days)</label>
           <label><input type="checkbox" id="ub-t-bill" checked> Bill status of the POs below</label>
           <label><input type="checkbox" id="ub-t-case" checked> Case history of forwarded indents (needs the indent list)</label>
           <label><input type="checkbox" id="ub-t-sup" checked> Supply details of matched PO lines (from the Case Tracker; replaces the PO bill-status check for them)</label></div>
-        <button class="btn" id="ub-fire" data-act="fire" disabled>▶ Daily Sequence</button>
-        <button class="btn" id="ub-stop" data-act="stop" style="display:none">Stop</button>
+        <div class="ub-toolbar" style="margin-top:0"><button class="ub-b primary" id="ub-fire" data-act="fire" disabled>▶ Fire Sequence</button>
+          <button class="ub-b" id="ub-stop" data-act="stop" style="display:none">Stop</button></div>
+        <div class="ub-h">Queue</div>
         <div id="ub-queue">Loading queue…</div><div id="ub-matrix"></div><div id="ub-log"></div>
       </div>
-      <div id="ub-tab-ind" style="display:none"><div id="ub-cons"></div><div id="ub-ind"></div></div>
+      <div id="ub-tab-ind" style="display:none"><div id="ub-cons" class="ub-card"></div><div id="ub-ind"></div></div>
       <div id="ub-tab-fwd" style="display:none"><div id="ub-fwd"></div></div>
     </div>`;
   root = container;
@@ -881,11 +1011,14 @@ export async function render(container) {
     else if (act === 'ipreview') startPreview(false, 'ind');
     else if (act === 'ipreviewall') startPreview(true, 'ind');
     else if (act === 'fcolall') { setHidden(new Set()); render_forwarded(); }
-    else if (act === 'matchall') confirmAllSuggested();
+    else if (act === 'matchall') { const n = fwdRows().filter(l => !l.sub_item_id && l.item_sno && suggest(l).pick).length; warnThen(`record ${n} sub-item match(es) in udm_indent_item`, confirmAllSuggested); }
+    else if (act === 'warncancel') warnCancel();
+    else if (act === 'xlsfwd') exportForwarded();
+    else if (act === 'xlsind') exportIndents();
     else if (act === 'match') { const s = el.parentElement.querySelector('select'); if (s?.value) setMatch(s.dataset.key, s.value, s.dataset.basis); }
     else if (act === 'unmatch') setMatch(el.dataset.key, null);
     else if (act === 'usepo') usePoLines(el.dataset.ind, +el.dataset.item, [...el.closest('details').querySelectorAll('input:checked')].map(i => i.value));
-    else if (act === 'savecases') saveDb();
+    else if (act === 'savecases') { const n = unsaved().length; if (n) warnThen(`save ${n} indent(s) to udm_indent_item`, saveDb); }
     else if (act === 'reloaddb') loadDb();
   });
 
@@ -917,7 +1050,7 @@ export async function render(container) {
     if (e.data.udmBotReply === 'run') onRun(e.data.run);
     if (e.data.udmBotReply === 'indent') { indentData = e.data.indent; render_indent(); render_forwarded(); }
     if (e.data.udmBotReply === 'cases') { caseData = e.data.cases; render_forwarded(); render_matrix(); }
-    if (e.data.udmBotReply === 'preview') { previewData = e.data.preview; render_forwarded(); render_indent_rows(); }
+    if (e.data.udmBotReply === 'preview') { previewData = e.data.preview; render_forwarded(); render_indent_rows(); scheduleRevenue(); }
     if (e.data.udmBotReply === 'supply') { supplyData = e.data.supply; render_forwarded(); render_matrix(); }
   };
   window.addEventListener('message', onMsg);
