@@ -4264,6 +4264,7 @@ const PD_FILTER_MAP = {
   pd_f_lineitem:   r => r.item_name,
   pd_f_stage:      r => r.process_stage,
   pd_f_pending:    r => r.pending_with,
+  pd_f_year:       r => r.sanction_year,
 };
 
 function pdOnTabOpen() {
@@ -4369,7 +4370,7 @@ async function pdSubItemAutoFill(inputVal) {
     if (cfg?.nexus?.url && cfg?.nexus?.key) {
       const rows = await nxFetch(
         `sanction_sub_item?select=sub_item_id,sub_item_name,processing_depot,` +
-        `sanction_line_item!inner(item_name,sanction_header!inner(under_power,plan_head,original_sanction_name))` +
+        `sanction_line_item!inner(item_name,sanction_header!inner(under_power,plan_head,original_sanction_name,sanction_year))` +
         `&sub_item_name=eq.${encodeURIComponent(name)}&limit=1`
       );
       if (rows.length) {
@@ -4379,6 +4380,9 @@ async function pdSubItemAutoFill(inputVal) {
         if (r.processing_depot) document.getElementById('pd_f_depot').value      = r.processing_depot;
         if (h.under_power)      document.getElementById('pd_f_underpower').value = h.under_power;
         if (r.sanction_line_item?.item_name) document.getElementById('pd_f_lineitem').value = r.sanction_line_item.item_name;
+        // Only set the year if it is an available option; an unmatched value would blank the select and hide every row.
+        const yrSel = document.getElementById('pd_f_year');
+        if (h.sanction_year && [...yrSel.options].some(o => o.value === h.sanction_year)) yrSel.value = h.sanction_year;
       }
     }
   } catch (e) {}
@@ -4441,6 +4445,7 @@ function pdApplyFilters() {
   const si  = document.getElementById('pd_f_subitem').value.trim().toLowerCase();
   const stg = document.getElementById('pd_f_stage').value;
   const pw  = document.getElementById('pd_f_pending').value;
+  const yr  = document.getElementById('pd_f_year').value;
 
   const session  = getActiveSession();
   const role     = session?.role || '';
@@ -4459,6 +4464,7 @@ function pdApplyFilters() {
     if (si  && !r.sub_item_name?.toLowerCase().includes(si)) return false;
     if (stg !== 'ALL' && r.process_stage     !== stg) return false;
     if (pw  !== 'ALL' && r.pending_with      !== pw)  return false;
+    if (yr  !== 'ALL' && r.sanction_year     !== yr)  return false;
     return true;
   });
   pdApplySortToFilteredRows(); // re-apply an already-active sort after the filter set changes
@@ -4498,6 +4504,7 @@ function pdCascadeFilters() {
       return PD_FILTER_MAP[otherId](r) === otherVal;
     }));
     const unique = [...new Set(subset.map(getVal).filter(v => v && String(v).trim()))].sort();
+    if (id === 'pd_f_year') unique.reverse(); // newest sanction year first
     const cur = sel.value;
     while (sel.options.length > 1) sel.remove(1);
     unique.forEach(v => { const o = document.createElement('option'); o.value = v; o.textContent = v; sel.appendChild(o); });
@@ -4650,7 +4657,7 @@ function pdResetFiltersConfirm() {
 }
 
 function pdResetFilters() {
-  ['pd_f_planhead', 'pd_f_depot', 'pd_f_underpower', 'pd_f_lineitem', 'pd_f_stage', 'pd_f_pending']
+  ['pd_f_planhead', 'pd_f_depot', 'pd_f_underpower', 'pd_f_lineitem', 'pd_f_stage', 'pd_f_pending', 'pd_f_year']
     .forEach(id => { document.getElementById(id).value = 'ALL'; });
   document.getElementById('pd_f_subitem').value = '';
   document.getElementById('pd_fetch_status').textContent = '';
@@ -6198,6 +6205,7 @@ function pdRenderSummaryExtras() {
     const si  = document.getElementById('pd_f_subitem')?.value || '';
     const st  = document.getElementById('pd_f_stage')?.value || 'ALL';
     const pw  = document.getElementById('pd_f_pending')?.value || 'ALL';
+    const yr  = document.getElementById('pd_f_year')?.value || 'ALL';
     const parts = [
       ph  !== 'ALL' ? `PLAN HEAD: ${ph}` : null,
       dep !== 'ALL' ? `DEPOT: ${dep}` : null,
@@ -6206,6 +6214,7 @@ function pdRenderSummaryExtras() {
       si              ? `SUB-ITEM: ${si}` : null,
       st  !== 'ALL' ? `STAGE: ${st}` : null,
       pw  !== 'ALL' ? `PENDING WITH: ${pw}` : null,
+      yr  !== 'ALL' ? `SANCTION YEAR: ${yr}` : null,
     ].filter(Boolean);
     labelEl.innerHTML = parts.length
       ? parts.map(p => `<span style='margin-right:16px;color:var(--accent-cyan);'>◊ ${p}</span>`).join('')
@@ -6380,7 +6389,7 @@ async function pdDownloadSummaryPDF() {
 }
 
 // ── Event wiring for the Process tab ──
-['pd_f_planhead', 'pd_f_depot', 'pd_f_underpower', 'pd_f_lineitem', 'pd_f_stage', 'pd_f_pending'].forEach(id => {
+['pd_f_planhead', 'pd_f_depot', 'pd_f_underpower', 'pd_f_lineitem', 'pd_f_stage', 'pd_f_pending', 'pd_f_year'].forEach(id => {
   document.getElementById(id).addEventListener('change', pdCascadeFilters);
 });
 document.getElementById('pd_f_subitem').addEventListener('input', (e) => pdSubItemSearch(e.target.value));
