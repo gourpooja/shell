@@ -48,13 +48,26 @@ export const dpNow = l => [isoDate(l.po_delivery_period), l.dp_ext ? String(l.dp
 // ---- one indent (a row of the indent list) + what the extension read for it -> lines ----
 // A line is one part (item) of the indent; a part with several PO lines gets one line per PO line (split_no 0, 1, ...).
 // `saved` are the lines already recorded for this indent (their sub-item match and PO-line choice are kept), `supply` the supply details just read.
-export function flattenIndent(ind, rec, saved = [], supply = {}) {
+// allocation and estimate of a part, from the View Demand page just read, else as saved
+const NOPV = { allocation: '', alloc_text: '', est_no: '', est_date: null, est_item_no: '', preview_at: null };
+function pvFields(pv, sno, saved) {
+  if (pv && !pv.error && pv.items) {
+    const its = sno ? pv.items.filter(x => x.item_sno === sno) : pv.items, h = pv.header || {};
+    return { allocation: [...new Set(its.map(x => x.label).filter(Boolean))].join(' | '), alloc_text: [...new Set(its.map(x => x.text).filter(Boolean))].join(' | '),
+      est_no: h.estimate_no || '', est_date: h.estimate_date || null, est_item_no: h.estimate_item_no || '', preview_at: new Date(pv.fetched_at).toISOString() };
+  }
+  const s = saved.find(x => x.item_sno === sno && x.preview_at) || saved.find(x => x.preview_at);
+  return s ? { allocation: sno || !saved.some(x => x.item_sno && x.preview_at) ? (s.allocation || '') : [...new Set(saved.filter(x => x.preview_at).map(x => x.allocation))].join(' | '),
+    alloc_text: s.alloc_text || '', est_no: s.est_no || '', est_date: s.est_date || null, est_item_no: s.est_item_no || '', preview_at: s.preview_at } : { ...NOPV };
+}
+
+export function flattenIndent(ind, rec, saved = [], supply = {}, preview = null) {
   const base = { indent_no: ind.demand_no, indent_date: ind.demand_date || null, status: ind.status || '', status_full: ind.status_full || '' };
   const keep = s => s ? { sub_item_id: s.sub_item_id || null, sub_item_name: s.sub_item_name || '', matched_at: s.matched_at || null, match_basis: s.match_basis || '', game_over: !!s.game_over } : { sub_item_id: null, sub_item_name: '', matched_at: null, match_basis: '', game_over: false };
   if (!rec || rec.error || !rec.items?.length) {
     return [{ ...base, item_sno: 0, split_no: 0, ...keep(saved.find(x => !x.item_sno)), consignee_code: ind.cons || '', consignee_name: ind.cons_label || '', indentor: ind.indentor || '', pl_code: ind.pl || '',
       description: ind.item || '', qty_text: ind.qty || '', value: ind.value ?? null, fetched_at: rec ? new Date(rec.fetched_at).toISOString() : null,
-      fetch_error: rec?.error || '' }];
+      fetch_error: rec?.error || '', ...pvFields(preview, 0, saved) }];
   }
   const single = rec.items.length === 1;
   const out = [];
@@ -74,7 +87,7 @@ export function flattenIndent(ind, rec, saved = [], supply = {}) {
       tender_no: tend?.no || '', tender_closing_date: tend?.closing_date || null, tender_type: tend?.type || '', tender_estimated: tend?.estimated ?? null,
       tender_finalized_on: tend?.finalized_on || null, tender_finalized_by: tend?.finalized_by || '', tender_decision: tend?.decision || '',
       case_json: d ? { proposals: d.proposals, tenders: d.tenders, pos: d.pos, mas: d.mas, demands: d.demands } : null,
-      fetched_at: new Date(rec.fetched_at).toISOString(), fetch_error: '' };
+      fetched_at: new Date(rec.fetched_at).toISOString(), fetch_error: '', ...pvFields(preview, it.item_sno || 0, saved) };
     // PO lines for this part: those of its consignee; cancelled ones only when nothing else is left
     const all = (d?.pos || []).filter(p => code6(p.consignee) === cc);
     const live = all.filter(p => !/cancel/i.test(p.status || ''));

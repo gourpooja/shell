@@ -20,6 +20,7 @@ let root, onMsg, S;
 let indentData = null;                       // the last indent list pulled by the extension (survives a re-render)
 const IF = { cons: '', status: '', q: '', show: 200 };  // Indents tab filters
 const FF = { cons: '', stage: '', q: '', show: 100, con: 'active', match: '' };    // Forwarded tab filters
+let previewData = null;                                  // allocation / estimate the extension read from View Demand, by indent no.
 let caseData = null;                                     // what the extension read from the Case Tracker, by indent no.
 let dbLines = new Map();                                 // saved lines (udm_indent_item), key "indent_no|item_sno"
 let supplyData = null;                                   // supply details just read by the extension, by "po|sr"
@@ -136,8 +137,10 @@ function onRun(run) {
     if (ind?.errors?.length) parts.push(ind.errors.join('; ') + '.');
     const cs = run.cases;
     if (cs?.supply?.length) parts.push(cs.done ? `Supply details: ${cs.supply.length - cs.errors.filter(x => /\|/.test(x)).length} of ${cs.supply.length} PO line(s) read.` : `Supply details: ${Math.min((cs.si || 0) + 1, cs.supply.length)} of ${cs.supply.length}${cs.i >= cs.list.length ? '…' : ' (after case history)'}.`);
-    if (cs) { parts.push(cs.done ? `Case history: ${cs.list.length - cs.errors.length} of ${cs.list.length} indent(s) read.` : `Case history: ${Math.min(cs.i + 1, cs.list.length)} of ${cs.list.length}${run.active ? '…' : ' (stopped)'}.`);
-      if (cs.errors.length) parts.push(cs.errors.slice(0, 3).join('; ') + (cs.errors.length > 3 ? '…' : '')); }
+    if (cs?.preview?.length) parts.push(cs.done ? `Indent details: ${cs.preview.filter(q => !cs.errors.some(x => x.startsWith(q.no + ':'))).length} of ${cs.preview.length} indent(s) read.` : `Indent details: ${Math.min((cs.pi || 0) + 1, cs.preview.length)} of ${cs.preview.length}${run.active ? '…' : ' (stopped)'}.`);
+    if (cs && (cs.list.length || !cs.preview?.length)) { parts.push(cs.done ? `Case history: ${cs.list.length - cs.errors.length} of ${cs.list.length} indent(s) read.` : `Case history: ${Math.min(cs.i + 1, cs.list.length)} of ${cs.list.length}${run.active ? '…' : ' (stopped)'}.`);
+    }
+    if (cs?.errors?.length) parts.push(cs.errors.slice(0, 3).join('; ') + (cs.errors.length > 3 ? '…' : ''));
     if (run.pos.length) parts.push(run.active ? `Checking UDM: ${done.length} of ${run.pos.length} PO(s) done.`
       : `UDM check of ${new Date(run.at).toLocaleString('en-IN')}: ${done.length} of ${run.pos.length} PO(s) read.`);
     $('ub-msg').textContent = parts.join(' ') + failed.map(f => ` | ${f.po}: ${f.error}`).join('');
@@ -268,17 +271,25 @@ function render_indent() {
 
 const byDateDesc = (a, b) => String(b.demand_date).localeCompare(String(a.demand_date)) || String(b.demand_no).localeCompare(String(a.demand_no));
 
+const indFiltered = () => {
+  const q = IF.q.trim().toLowerCase();
+  return (indentData?.rows || []).filter(r => !isForwarded(r) && (!IF.cons || r.cons === IF.cons) && (!IF.status || r.status === IF.status) &&
+    (!q || [r.demand_no, r.item, r.pl].join(' ').toLowerCase().includes(q))).sort(byDateDesc);
+};
+// allocation / estimate of an indent as read from View NS Demand
+const pvOf = no => { const p = previewData?.items?.[no]; return p && !p.error ? { al: [...new Set((p.items || []).map(x => x.label).filter(Boolean))].join(' | '), tip: [...new Set((p.items || []).map(x => x.text))].join(' | '), h: p.header || {} } : null; };
+
 function render_indent_rows() {
   const box = $('ub-ind-table');
   if (!box || !indentData) return;
-  const q = IF.q.trim().toLowerCase();
-  const list = indentData.rows.filter(r => !isForwarded(r) && (!IF.cons || r.cons === IF.cons) && (!IF.status || r.status === IF.status) &&
-    (!q || [r.demand_no, r.item, r.pl].join(' ').toLowerCase().includes(q))).sort(byDateDesc);
+  const list = indFiltered();
+  const pvn = previewTargets(false, 'ind').length;
   const shown = list.slice(0, IF.show);
-  box.innerHTML = `<p>${list.length} indent(s)</p>` + (shown.length ?
-    `<table class="ub-t"><tr><th>Sl No.</th><th>Indent No.</th><th>Indent Date</th><th>Item Details</th><th>Total Cost ₹</th><th>Status</th></tr>` +
-    shown.map((r, i) => `<tr><td>${i + 1}</td><td>${esc(r.demand_no)}</td><td>${esc(dmyFmt(r.demand_date))}</td><td>${esc(cut(r.item, 75))}</td>` +
-      `<td style="text-align:right">${esc(money(r.value))}</td><td title="${esc(r.status_full || '')}">${esc(r.status)}</td></tr>`).join('') + '</table>' : '') +
+  box.innerHTML = `<p>${list.length} indent(s) <button class="btn" data-act="ipreview" ${pvn ? '' : 'disabled'} title="Reads View NS Demand of the indents listed here (the filters apply): allocation and sanctioned estimate">Get indent details (${pvn})</button> <button class="btn" data-act="ipreviewall" ${list.some(r => r.key) ? '' : 'disabled'}>Re-read all listed</button></p>` + (shown.length ?
+    `<table class="ub-t"><tr><th>Sl No.</th><th>Indent No.</th><th>Indent Date</th><th>Item Details</th><th>Total Cost ₹</th><th>Status</th><th>Allocation</th><th>Estimate No</th><th>Estimate date</th><th>Estimate Sl No</th></tr>` +
+    shown.map((r, i) => { const v = pvOf(r.demand_no); return `<tr><td>${i + 1}</td><td>${esc(r.demand_no)}</td><td>${esc(dmyFmt(r.demand_date))}</td><td>${esc(cut(r.item, 75))}</td>` +
+      `<td style="text-align:right">${esc(money(r.value))}</td><td title="${esc(r.status_full || '')}">${esc(r.status)}</td>` +
+      (v ? `<td title="${esc(v.tip)}">${esc(v.al)}</td><td>${esc(v.h.estimate_no)}</td><td>${esc(v.h.estimate_date ? dmyFmt(v.h.estimate_date) : '')}</td><td>${esc(v.h.estimate_item_no)}</td>` : '<td></td><td></td><td></td><td></td>') + '</tr>'; }).join('') + '</table>' : '') +
     (list.length > shown.length ? `<button class="btn" data-act="more">Show more (${list.length - shown.length} left)</button>` : '');
 }
 
@@ -290,7 +301,8 @@ const COLS = ['indent_no', 'item_sno', 'split_no', 'indent_date', 'status', 'sta
   'proposal_no', 'proposal_date', 'proposal_approved_by', 'proposal_approved_on', 'proposal_mode', 'proposal_value',
   'tender_no', 'tender_closing_date', 'tender_type', 'tender_estimated', 'tender_finalized_on', 'tender_finalized_by', 'tender_decision',
   'po_no', 'po_date', 'po_sr_no', 'po_firm', 'po_value', 'po_delivery_period', 'po_status', 'po_count', 'case_json', 'fetched_at', 'fetch_error',
-  'sub_item_id', 'sub_item_name', 'matched_at', 'match_basis', 'ma_text', 'dp_ext', 'supply', 'supply_at', 'game_over'];
+  'sub_item_id', 'sub_item_name', 'matched_at', 'match_basis', 'ma_text', 'dp_ext', 'supply', 'supply_at', 'game_over',
+  'allocation', 'alloc_text', 'est_no', 'est_date', 'est_item_no', 'preview_at'];
 const dbRow = l => { const o = {}; for (const c of COLS) o[c] = l[c] === undefined ? null : l[c]; return o; };
 const lineKey = l => `${l.indent_no}|${l.item_sno || 0}|${l.split_no || 0}`;
 const fwdIndents = () => {
@@ -322,7 +334,7 @@ function fwdRows() {
   for (const ind of fwdIndents()) {
     const saved = savedOf(ind.demand_no), fresh = caseData?.items?.[ind.demand_no];
     const rec = fresh && !fresh.error ? fresh : recFromSaved(saved);
-    const lines = flattenIndent(ind, rec, saved, sup);
+    const lines = flattenIndent(ind, rec, saved, sup, previewData?.items?.[ind.demand_no]);
     // a failed read keeps what was saved
     if (fresh?.error && saved.length) { out.push(...saved.map(s => ({ ...s, fetch_error: fresh.error }))); continue; }
     out.push(...lines);
@@ -363,15 +375,17 @@ function supplyTargets() {
 const sigOf = no => {
   const r = caseData?.items?.[no];
   const sup = fwdRows().filter(l => l.indent_no === no && l.supply_at).map(l => l.supply_at).sort().pop() || '';
-  return `${r && !r.error ? r.fetched_at : 0}|${sup}`;
+  const pv = previewData?.items?.[no];
+  return `${r && !r.error ? r.fetched_at : 0}|${sup}|${pv && !pv.error ? pv.fetched_at : 0}`;
 };
 const unsaved = () => fwdIndents().map(r => r.demand_no).filter(no => {
   const fresh = caseData?.items?.[no];
   const supplied = fwdRows().some(l => l.indent_no === no && l._supFresh);
-  return ((fresh && !fresh.error) || supplied) && savedAt.get(no) !== sigOf(no);
+  const pvNew = previewData?.items?.[no] && !previewData.items[no].error;
+  return ((fresh && !fresh.error) || supplied || pvNew) && savedAt.get(no) !== sigOf(no);
 });
 
-const missingTable = e => /42P01|does not exist|PGRST205|schema cache|split_no|udm_indent_flag/i.test(String(e.message));
+const missingTable = e => /42P01|does not exist|PGRST205|schema cache|split_no|udm_indent_flag|est_no|allocation|preview_at/i.test(String(e.message));
 async function loadDb() {
   dbState = 'loading';
   try {
@@ -517,6 +531,43 @@ function startCases(list, withCases = true) {
   $('ub-msg').textContent = `Started: ${withCases ? list.length + ' indent(s) for case history' : ''}${withCases && supply.length ? ' and ' : ''}${supply.length ? supply.length + ' PO line(s) for supply details' : ''}. Complete login and the DSC PIN in the IREPS tab.`;
 }
 
+// indents whose View Demand page was never read (or all of them), skipping Non-Concern and game over ones; each needs its demand key from the indent list
+const keyOf = no => fwdIndents().find(r => r.demand_no === no)?.key || '';
+function previewTargets(all, scope = 'fwd') {
+  if (scope === 'ind') {  // the indents listed in the Indents tab (its filters apply)
+    const seen = new Set();
+    return indFiltered().filter(r => r.key && concern(r.demand_no) && !seen.has(r.demand_no) && seen.add(r.demand_no))
+      .filter(r => all || !(previewData?.items?.[r.demand_no] && !previewData.items[r.demand_no].error)).map(r => ({ no: r.demand_no, key: r.key, kind: r.key_kind }));
+  }
+  const lines = fwdRows();
+  return fwdIndents().filter(r => concern(r.demand_no) && r.key).filter(r => {
+    const mine = lines.filter(l => l.indent_no === r.demand_no);
+    if (mine.length && mine.every(l => l.game_over)) return false;
+    if (all) return true;
+    const ok = previewData?.items?.[r.demand_no];
+    return !(ok && !ok.error) && !mine.some(l => l.preview_at);
+  }).map(r => ({ no: r.demand_no, key: r.key, kind: r.key_kind }));
+}
+function startPreview(all, scope = 'fwd') {
+  const list = previewTargets(all, scope);
+  if (!list.length) return showToast((scope === 'ind' ? indFiltered() : fwdIndents()).some(r => !r.key) ? 'Nothing to read. Pull the indent list again once, so the View Demand keys are captured.' : 'Nothing to read', 'error');
+  if (!S?.bot) { $('ub-msg').textContent = 'Bot extension not detected. Install or reload it, then refresh this page.'; return send('ping'); }
+  send('start', { pos: [], tasks: { indent: false, bills: false, cases: true }, consignees: [], cases: [], supply: [], preview: list, dates: {}, skip: [...flags.keys()] });
+  $('ub-msg').textContent = `Started: View Demand of ${list.length} indent(s). Complete login and DSC in the IREPS tab if it asks.`;
+}
+
+// ---- columns of the Forwarded table: the chosen ones are remembered in this browser; the mandatory ones cannot be hidden
+const HID_KEY = 'udm_bot_fwd_hidden';
+const getHidden = () => { try { return new Set(JSON.parse(localStorage.getItem(HID_KEY) || '[]')); } catch { return new Set(); } };
+const setHidden = set => { try { localStorage.setItem(HID_KEY, JSON.stringify([...set])); } catch {} };
+
+function colMenu() {
+  const hid = getHidden();
+  return `<details class="ub-cols" style="display:inline-block;position:relative"><summary class="btn" style="display:inline-block">Columns</summary><div style="position:absolute;z-index:5;background:var(--bg,#fff);border:1px solid #8885;padding:8px;min-width:190px;max-height:60vh;overflow:auto">` +
+    FCOLS.map(c => `<label style="display:block"><input type="checkbox" data-act="fcol" value="${c.id}" ${c.m || !hid.has(c.id) ? 'checked' : ''} ${c.m ? 'disabled' : ''}> ${esc(c.label)}${c.m ? ' <small>(always shown)</small>' : ''}</label>`).join('') +
+    `<button class="btn" data-act="fcolall" style="margin-top:6px">Show all</button></div></details>`;
+}
+
 function render_forwarded() {
   rowsMemo = null;
   const box = $('ub-fwd');
@@ -525,26 +576,26 @@ function render_forwarded() {
   $('ub-fwd-n').textContent = all.length ? `(${all.length})` : '';
   if (!all.length) { box.innerHTML = '<p>No forwarded indents yet. Pull the indent list first (Daily Sequence tab).</p>'; return; }
   const lines = fwdRows();
-  const pend = pendingCases(false).length, un = unsaved().length, tg = supplyTargets().length;
+  const pend = pendingCases(false).length, un = unsaved().length, tg = supplyTargets().length, pvn = previewTargets(false).length;
   const sugg = lines.filter(l => !l.sub_item_id && l.item_sno && suggest(l).pick).length;
   const errs = new Map();
   lines.forEach(l => l.fetch_error && errs.set(l.fetch_error, (errs.get(l.fetch_error) || 0) + 1));
   const errNote = errs.size ? `<p class="ub-warn">Case history errors: ${[...errs].slice(0, 3).map(([m, n]) => `${esc(String(m).slice(0, 200))} (${n})`).join(' | ')}</p>` : '';
-  const hint = errNote + (dbState === 'missing' ? `<p class="ub-warn">Setup needed: run <code>sql/udm_indent.sql</code> and then <code>sql/udm_indent_v2.sql</code> in Supabase, then press Reload saved.</p>`
+  const hint = errNote + (dbState === 'missing' ? `<p class="ub-warn">Setup needed: run <code>sql/udm_indent.sql</code>, <code>sql/udm_indent_v2.sql</code> and <code>sql/udm_indent_v3.sql</code> in Supabase, then press Reload saved.</p>`
     : dbState === 'error' ? '<p class="ub-warn">Could not read saved lines from the database.</p>' : dbState === 'loading' ? '<p>Reading saved lines…</p>' : '') +
     (subState === 'error' ? '<p class="ub-warn">Could not read Shell sub-items for matching.</p>' : subState === 'loading' ? '<p>Reading Shell sub-items…</p>' : '');
   const cons = new Map();
   lines.forEach(l => cons.set(l.consignee_code, l.consignee_name || ''));
   const opt = (v, t, cur) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(t)}</option>`;
   box.innerHTML = `<div class="ub-bar"><button class="btn" data-act="fetchcases">Fetch case history (${pend})</button> ` +
-    `<button class="btn" data-act="fetchall">Refresh all</button> <button class="btn" data-act="fetchsupply" ${tg ? '' : 'disabled'}>Supply details only (${tg} PO line(s))</button> ` +
+    `<button class="btn" data-act="fetchall">Refresh all</button> <button class="btn" data-act="fetchpreview" ${pvn ? '' : 'disabled'} title="Reads View NS Demand of each indent: allocation and sanctioned estimate">Get indent details (${pvn})</button> <button class="btn" data-act="fetchpreviewall" title="Read the View Demand page of every concerned indent again">Re-read all</button>  <button class="btn" data-act="fetchsupply" ${tg ? '' : 'disabled'}>Supply details only (${tg} PO line(s))</button> ` +
     `<button class="btn" data-act="matchall" ${sugg ? '' : 'disabled'}>Confirm suggested matches (${sugg})</button> ` +
     `<button class="btn" data-act="savecases" ${un ? '' : 'disabled'}>Save to database (${un})</button> <button class="btn" data-act="reloaddb">Reload saved</button></div>${hint}<div id="ub-fwd-prog"></div>` +
     `<div class="ub-filters"><label>Consignee <select id="ub-g-cons">${opt('', 'All', FF.cons)}${[...cons].filter(([c]) => c).map(([c, l]) => opt(c, `${c} ${l.split(',')[0]}`, FF.cons)).join('')}</select></label> ` +
     `<label>Stage <select id="ub-g-stage">${opt('', 'All', FF.stage)}${STAGES.map(s => opt(s, `${s} (${lines.filter(l => stageOf(l) === s).length})`, FF.stage)).join('')}</select></label> ` +
     `<label>Show <select id="ub-g-con">${opt('active', 'Concerned indents', FF.con)}${opt('non', 'Non-Concern indents', FF.con)}${opt('all', 'All', FF.con)}</select></label> ` +
     `<label>Match <select id="ub-g-match">${opt('', 'All', FF.match)}${opt('no', 'Not matched', FF.match)}${opt('yes', 'Matched', FF.match)}${opt('over', 'Game over', FF.match)}</select></label> ` +
-    `<label>Search <input id="ub-g-q" value="${esc(FF.q)}" placeholder="indent, item, case, tender, PO, firm, sub-item"></label></div><div id="ub-fwd-table"></div>`;
+    ` ${colMenu()} <label>Search <input id="ub-g-q" value="${esc(FF.q)}" placeholder="indent, item, case, tender, PO, firm, sub-item"></label></div><div id="ub-fwd-table"></div>`;
   render_forwarded_rows();
 }
 
@@ -555,43 +606,61 @@ function render_forwarded_rows() {
   const list = fwdRows().filter(l => (!FF.cons || l.consignee_code === FF.cons) && (!FF.stage || stageOf(l) === FF.stage) &&
     (FF.con === 'all' || (FF.con === 'non') === !concern(l.indent_no)) &&
     (!FF.match || (FF.match === 'no' ? !l.sub_item_id && !l.game_over : FF.match === 'yes' ? !!l.sub_item_id : l.game_over)) &&
-    (!q || [l.indent_no, l.description, l.pl_code, l.case_no, l.tender_no, l.po_no, l.po_firm, l.proposal_no, l.sub_item_id, l.sub_item_name].join(' ').toLowerCase().includes(q)))
+    (!q || [l.indent_no, l.description, l.pl_code, l.allocation, l.est_no, l.case_no, l.tender_no, l.po_no, l.po_firm, l.proposal_no, l.sub_item_id, l.sub_item_name].join(' ').toLowerCase().includes(q)))
     .sort((a, b) => String(b.indent_date).localeCompare(String(a.indent_date)) || String(a.indent_no).localeCompare(String(b.indent_no)) || a.item_sno - b.item_sno || (a.split_no || 0) - (b.split_no || 0));
   const shown = list.slice(0, FF.show);
-  const d = x => x ? dmyFmt(String(x).slice(0, 10)) : '';
-  const matchCell = l => {
-    if (!l.item_sno) return '<td colspan="2"></td>';
-    if (l.sub_item_id) return `<td>${esc(l.sub_item_id)}${l.game_over ? ' <b title="Bill passed: nothing more to follow">game over</b>' : ''}</td><td title="matched ${esc(d(l.matched_at))} · ${esc(l.match_basis)}">${esc(l.sub_item_name)} ` +
-      (l.game_over ? '' : `<button class="btn" data-act="unmatch" data-key="${esc(lineKey(l))}" title="Unfreeze this match">✕</button>`) + '</td>';
-    if (subState !== 'ok') return '<td colspan="2"><small>' + (subState === 'loading' ? 'reading sub-items…' : '—') + '</small></td>';
-    const s = suggest(l);
-    if (!s.list.length) return '<td colspan="2"><small>no sub-item with this indent no.</small></td>';
-    return `<td colspan="2"><select data-key="${esc(lineKey(l))}" data-basis="${esc(s.basis)}"><option value="">— choose —</option>` +
-      s.list.map(x => `<option value="${esc(x.sub_item_id)}" ${s.pick && String(s.pick.sub_item_id) === String(x.sub_item_id) ? 'selected' : ''}>${esc(x.sub_item_id)} · ${esc(cut(x.sub_item_name, 40))} · ${esc(x.consignee_depot || '')} · ${esc(x.qty)} · ${esc(x.status)}</option>`).join('') +
-      `</select> <button class="btn" data-act="match">Match</button></td>`;
-  };
-  const poCell = l => {
-    const unresolved = !l.po_no && l.po_count > 0;
-    const picker = (l.candidates?.length > 1 && !l.sub_item_id) ? `<details><summary>${unresolved ? `choose PO line (${l.candidates.length})` : 'change / split'}</summary>` +
-      l.candidates.map(c => `<label style="display:block"><input type="checkbox" value="${esc(c.no)}|${esc(c.sr)}" ${c.no === l.po_no && c.sr === l.po_sr_no ? 'checked' : ''}> ${esc(c.no)} / ${esc(c.sr)} · ₹${esc(money(c.value))} · ${esc(cut(c.firm, 20))}${/cancel/i.test(c.status || '') ? ' · cancelled' : ''}</label>`).join('') +
-      `<button class="btn" data-act="usepo" data-ind="${esc(l.indent_no)}" data-item="${l.item_sno}">Use selected</button></details>` : '';
-    return `<td>${esc(l.po_no ? l.po_no + ' / ' + l.po_sr_no : '')}${unresolved ? '' : ''}${picker}</td><td>${esc(d(l.po_date))}</td><td title="${esc(l.po_firm)}">${esc(cut(l.po_firm, 22))}</td>` +
-      `<td style="text-align:right">${esc(money(l.po_value))}</td><td>${esc(d(isoDp(l.po_delivery_period)))}</td><td>${esc(l.po_status)}</td>`;
-  };
+  const hidden = getHidden(), vis = FCOLS.filter(c => c.m || !hidden.has(c.id));
+  const head = vis.map(c => c.h.map(x => `<th>${x}</th>`).join('')).join('');
   box.innerHTML = `<p>${list.length} line(s)</p>` + (shown.length ?
-    `<div style="overflow:auto;max-height:75vh"><table class="ub-t" style="font-size:12px;min-width:2300px"><tr><th>Sl</th><th>Indent No</th><th>Part</th><th>Indent date</th><th>Consignee</th><th>Item detail</th><th>Qty</th><th>Value ₹</th>` +
-    `<th>Case</th><th>Proposal</th><th>Tender</th><th>PO No / Sl</th><th>PO date</th><th>Firm</th><th>PO amount ₹</th><th>DP</th><th>PO status</th><th>Stage</th><th>MA</th><th>DP extension</th>` +
-    `<th>Sub-item ID</th><th>Sub-item name</th><th>Non-concern</th></tr>` +
-    shown.map((l, i) => `<tr${concern(l.indent_no) ? '' : ' style="opacity:.55"'}><td>${i + 1}</td><td>${esc(l.indent_no)}</td><td>${l.item_sno || ''}${l.split_no ? '.' + l.split_no : ''}</td><td>${esc(d(l.indent_date))}</td>` +
-      `<td title="${esc(l.consignee_name)}">${esc(l.consignee_code)}<br><small>${esc(cut(String(l.consignee_name).split(',')[0], 18))}</small></td>` +
-      `<td title="${esc(l.description)}"><small>${esc(l.pl_code)}</small> ${esc(cut(l.description, 75))}</td><td>${esc(l.qty_text)}</td><td style="text-align:right">${esc(money(l.value))}</td>` +
-      `<td>${esc(l.case_no)}</td><td>${esc(l.proposal_no)}${l.proposal_date ? '<br><small>' + esc(d(l.proposal_date)) + '</small>' : ''}</td>` +
-      `<td>${esc(l.tender_no)}${l.tender_closing_date ? '<br><small>closes ' + esc(d(l.tender_closing_date)) + '</small>' : ''}</td>` +
-      poCell(l) + `<td title="${esc(l.fetch_error || '')}">${esc(stageOf(l))}${l.fetch_error ? `<br><small class="ub-warn">${esc(String(l.fetch_error).slice(0, 80))}</small>` : ''}</td>` +
-      `<td title="${esc(l.ma_text)}"><small>${esc(cut(l.ma_text, 60))}</small></td><td>${esc(d(l.dp_ext))}</td>` + matchCell(l) +
-      `<td><input type="checkbox" data-act="concern" data-ind="${esc(l.indent_no)}" ${concern(l.indent_no) ? '' : 'checked'} title="Skip this indent for fetching and updating"></td></tr>`).join('') + '</table></div>' : '') +
+    `<div style="overflow:auto;max-height:75vh"><table class="ub-t" style="font-size:12px"><tr>${head}</tr>` +
+    shown.map((l, i) => `<tr${concern(l.indent_no) ? '' : ' style="opacity:.55"'}>` + vis.map(c => c.td(l, i)).join('') + '</tr>').join('') + '</table></div>' : '') +
     (list.length > shown.length ? `<button class="btn" data-act="morefwd">Show more (${list.length - shown.length} left)</button>` : '');
 }
+const matchHtml = l => {
+  if (!l.item_sno) return '<td colspan="2"></td>';
+  if (l.sub_item_id) return `<td>${esc(l.sub_item_id)}${l.game_over ? ' <b title="Bill passed: nothing more to follow">game over</b>' : ''}</td><td title="matched ${esc(fdate(l.matched_at))} · ${esc(l.match_basis)}">${esc(l.sub_item_name)} ` +
+    (l.game_over ? '' : `<button class="btn" data-act="unmatch" data-key="${esc(lineKey(l))}" title="Unfreeze this match">✕</button>`) + '</td>';
+  if (subState !== 'ok') return '<td colspan="2"><small>' + (subState === 'loading' ? 'reading sub-items…' : '—') + '</small></td>';
+  const s = suggest(l);
+  if (!s.list.length) return '<td colspan="2"><small>no sub-item with this indent no.</small></td>';
+  return `<td colspan="2"><select data-key="${esc(lineKey(l))}" data-basis="${esc(s.basis)}"><option value="">— choose —</option>` +
+    s.list.map(x => `<option value="${esc(x.sub_item_id)}" ${s.pick && String(s.pick.sub_item_id) === String(x.sub_item_id) ? 'selected' : ''}>${esc(x.sub_item_id)} · ${esc(cut(x.sub_item_name, 40))} · ${esc(x.consignee_depot || '')} · ${esc(x.qty)} · ${esc(x.status)}</option>`).join('') +
+    `</select> <button class="btn" data-act="match">Match</button></td>`;
+};
+const pickerHtml = l => { const unresolved = !l.po_no && l.po_count > 0;
+  return (l.candidates?.length > 1 && !l.sub_item_id) ? `<details><summary>${unresolved ? `choose PO line (${l.candidates.length})` : 'change / split'}</summary>` +
+    l.candidates.map(c => `<label style="display:block"><input type="checkbox" value="${esc(c.no)}|${esc(c.sr)}" ${c.no === l.po_no && c.sr === l.po_sr_no ? 'checked' : ''}> ${esc(c.no)} / ${esc(c.sr)} · ₹${esc(money(c.value))} · ${esc(cut(c.firm, 20))}${/cancel/i.test(c.status || '') ? ' · cancelled' : ''}</label>`).join('') +
+    `<button class="btn" data-act="usepo" data-ind="${esc(l.indent_no)}" data-item="${l.item_sno}">Use selected</button></details>` : ''; };
+// every column of the Forwarded table. m = mandatory (cannot be hidden)
+const FCOLS = [
+  { id: 'sl', m: 1, label: 'Sl', h: ['Sl'], td: (l, i) => `<td>${i + 1}</td>` },
+  { id: 'indent', m: 1, label: 'Indent No', h: ['Indent No'], td: l => `<td>${esc(l.indent_no)}</td>` },
+  { id: 'part', m: 1, label: 'Part', h: ['Part'], td: l => `<td>${l.item_sno || ''}${l.split_no ? '.' + l.split_no : ''}</td>` },
+  { id: 'idate', label: 'Indent date', h: ['Indent date'], td: l => `<td>${esc(fdate(l.indent_date))}</td>` },
+  { id: 'cons', label: 'Consignee', h: ['Consignee'], td: l => `<td title="${esc(l.consignee_name)}">${esc(l.consignee_code)}<br><small>${esc(cut(String(l.consignee_name).split(',')[0], 18))}</small></td>` },
+  { id: 'item', m: 1, label: 'Item detail', h: ['Item detail'], td: l => `<td title="${esc(l.description)}"><small>${esc(l.pl_code)}</small> ${esc(cut(l.description, 75))}</td>` },
+  { id: 'qty', label: 'Qty', h: ['Qty'], td: l => `<td>${esc(l.qty_text)}</td>` },
+  { id: 'value', label: 'Value ₹', h: ['Value ₹'], td: l => `<td style="text-align:right">${esc(money(l.value))}</td>` },
+  { id: 'alloc', label: 'Allocation', h: ['Allocation'], td: l => `<td title="${esc(l.alloc_text)}">${esc(l.allocation)}</td>` },
+  { id: 'estno', label: 'Estimate No', h: ['Estimate No'], td: l => `<td>${esc(l.est_no)}</td>` },
+  { id: 'estdt', label: 'Estimate date', h: ['Estimate date'], td: l => `<td>${esc(fdate(l.est_date))}</td>` },
+  { id: 'estsl', label: 'Estimate Sl No', h: ['Estimate Sl No'], td: l => `<td>${esc(l.est_item_no)}</td>` },
+  { id: 'case', label: 'Case', h: ['Case'], td: l => `<td>${esc(l.case_no)}</td>` },
+  { id: 'prop', label: 'Proposal', h: ['Proposal'], td: l => `<td>${esc(l.proposal_no)}${l.proposal_date ? '<br><small>' + esc(fdate(l.proposal_date)) + '</small>' : ''}</td>` },
+  { id: 'tend', label: 'Tender', h: ['Tender'], td: l => `<td>${esc(l.tender_no)}${l.tender_closing_date ? '<br><small>closes ' + esc(fdate(l.tender_closing_date)) + '</small>' : ''}</td>` },
+  { id: 'po', label: 'PO No / Sl', h: ['PO No / Sl'], td: l => `<td>${esc(l.po_no ? l.po_no + ' / ' + l.po_sr_no : '')}${pickerHtml(l)}</td>` },
+  { id: 'podt', label: 'PO date', h: ['PO date'], td: l => `<td>${esc(fdate(l.po_date))}</td>` },
+  { id: 'firm', label: 'Firm', h: ['Firm'], td: l => `<td title="${esc(l.po_firm)}">${esc(cut(l.po_firm, 22))}</td>` },
+  { id: 'poamt', label: 'PO amount ₹', h: ['PO amount ₹'], td: l => `<td style="text-align:right">${esc(money(l.po_value))}</td>` },
+  { id: 'dp', label: 'DP', h: ['DP'], td: l => `<td>${esc(fdate(isoDp(l.po_delivery_period)))}</td>` },
+  { id: 'postat', label: 'PO status', h: ['PO status'], td: l => `<td>${esc(l.po_status)}</td>` },
+  { id: 'stage', label: 'Stage', h: ['Stage'], td: l => `<td title="${esc(l.fetch_error || '')}">${esc(stageOf(l))}${l.fetch_error ? `<br><small class="ub-warn">${esc(String(l.fetch_error).slice(0, 80))}</small>` : ''}</td>` },
+  { id: 'ma', label: 'MA', h: ['MA'], td: l => `<td title="${esc(l.ma_text)}"><small>${esc(cut(l.ma_text, 60))}</small></td>` },
+  { id: 'dpext', label: 'DP extension', h: ['DP extension'], td: l => `<td>${esc(fdate(l.dp_ext))}</td>` },
+  { id: 'match', m: 1, label: 'Sub-item ID / name', h: ['Sub-item ID', 'Sub-item name'], td: l => matchHtml(l) },
+  { id: 'nc', m: 1, label: 'Non-concern', h: ['Non-concern'], td: l => `<td><input type="checkbox" data-act="concern" data-ind="${esc(l.indent_no)}" ${concern(l.indent_no) ? '' : 'checked'} title="Skip this indent for fetching and updating"></td>` },
+];
+const fdate = x => x ? dmyFmt(String(x).slice(0, 10)) : '';
 // the PO delivery period is a date when IREPS gives one
 const isoDp = x => (/^\d{4}-\d\d-\d\d/.test(String(x || '')) ? String(x).slice(0, 10) : '');
 
@@ -807,6 +876,11 @@ export async function render(container) {
     else if (act === 'fetchcases') startCases(pendingCases(false));
     else if (act === 'fetchall') startCases(pendingCases(true));
     else if (act === 'fetchsupply') startCases([], false);
+    else if (act === 'fetchpreview') startPreview(false);
+    else if (act === 'fetchpreviewall') startPreview(true);
+    else if (act === 'ipreview') startPreview(false, 'ind');
+    else if (act === 'ipreviewall') startPreview(true, 'ind');
+    else if (act === 'fcolall') { setHidden(new Set()); render_forwarded(); }
     else if (act === 'matchall') confirmAllSuggested();
     else if (act === 'match') { const s = el.parentElement.querySelector('select'); if (s?.value) setMatch(s.dataset.key, s.value, s.dataset.basis); }
     else if (act === 'unmatch') setMatch(el.dataset.key, null);
@@ -822,6 +896,7 @@ export async function render(container) {
     else if (e.target.id === 'ub-g-cons') { FF.cons = e.target.value; FF.show = 100; render_forwarded_rows(); }
     else if (e.target.id === 'ub-g-stage') { FF.stage = e.target.value; FF.show = 100; render_forwarded_rows(); }
     else if (e.target.id === 'ub-g-con') { FF.con = e.target.value; FF.show = 100; render_forwarded_rows(); }
+    else if (e.target.dataset?.act === 'fcol') { const h = getHidden(); e.target.checked ? h.delete(e.target.value) : h.add(e.target.value); setHidden(h); render_forwarded_rows(); }
     else if (e.target.id === 'ub-g-match') { FF.match = e.target.value; FF.show = 100; render_forwarded_rows(); }
     else if (e.target.dataset?.act === 'concern') setConcern(e.target.dataset.ind, e.target.checked);
     else if (e.target.id === 'ub-t-ind' || e.target.id === 'ub-t-bill' || e.target.id === 'ub-t-sup') updateFire();
@@ -842,6 +917,7 @@ export async function render(container) {
     if (e.data.udmBotReply === 'run') onRun(e.data.run);
     if (e.data.udmBotReply === 'indent') { indentData = e.data.indent; render_indent(); render_forwarded(); }
     if (e.data.udmBotReply === 'cases') { caseData = e.data.cases; render_forwarded(); render_matrix(); }
+    if (e.data.udmBotReply === 'preview') { previewData = e.data.preview; render_forwarded(); render_indent_rows(); }
     if (e.data.udmBotReply === 'supply') { supplyData = e.data.supply; render_forwarded(); render_matrix(); }
   };
   window.addEventListener('message', onMsg);
