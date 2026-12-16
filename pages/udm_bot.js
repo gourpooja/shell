@@ -774,6 +774,7 @@ function showTab(name) {
   $('ub-tab-fwd').style.display = name === 'fwd' ? '' : 'none';
   if (name === 'fwd') { if (dbState === 'idle') loadDb(); if (subState === 'idle' || (subState !== 'loading' && Date.now() - subAt > 20000)) loadSubItems(); }  // sub-items mapped in Shell meanwhile are picked up
   root.querySelectorAll('[data-act=tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
+  try { sessionStorage.setItem('udm_bot_tab', name); } catch (e) { /* ignore */ }
 }
 
 function addCons() {
@@ -1060,6 +1061,7 @@ export async function render(container) {
   window.addEventListener('message', onMsg);
   await loadQueue();
   send('ping');
+  try { const t = sessionStorage.getItem('udm_bot_tab'); if (t === 'ind' || t === 'fwd') showTab(t); } catch (e) { /* kept for this visit only */ }
 }
 
 export function destroy(container) {
