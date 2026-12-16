@@ -65,6 +65,18 @@ export function flattenIndent(ind, rec, saved = [], supply = {}, preview = null)
   const base = { indent_no: ind.demand_no, indent_date: ind.demand_date || null, status: ind.status || '', status_full: ind.status_full || '' };
   const keep = s => s ? { sub_item_id: s.sub_item_id || null, sub_item_name: s.sub_item_name || '', matched_at: s.matched_at || null, match_basis: s.match_basis || '', game_over: !!s.game_over } : { sub_item_id: null, sub_item_name: '', matched_at: null, match_basis: '', game_over: false };
   if (!rec || rec.error || !rec.items?.length) {
+    // case history not read yet: the parts are known from the View NS Demand page (or from lines saved earlier from it)
+    const pvItems = preview && !preview.error && preview.items?.length ? [...new Map(preview.items.filter(x => x.item_sno).map(x => [x.item_sno, x])).values()] : [];
+    if (pvItems.length) {
+      return pvItems.map(it => {
+        const sv = saved.find(x => x.item_sno === it.item_sno);
+        const m = /^\s*(\d{6,})\s*-\s*(.*)$/s.exec(it.item || '');
+        return { ...base, item_sno: it.item_sno, split_no: 0, ...keep(sv), consignee_code: code6(it.consignee) || ind.cons || '', consignee_name: nameOf(it.consignee) || ind.cons_label || '', indentor: ind.indentor || '',
+          pl_code: m ? m[1] : (ind.pl || ''), description: m ? m[2] : (it.item || ''), qty_text: it.qty || '', value: it.value ?? null, fetched_at: null, fetch_error: '', ...pvFields(preview, it.item_sno, saved) };
+      });
+    }
+    const svParts = saved.filter(x => x.item_sno > 0 && !x.fetched_at);
+    if (!rec && svParts.length) return svParts.map(x => ({ ...base, ...x, split_no: 0, fetched_at: null, fetch_error: '', ...keep(x), ...pvFields(null, x.item_sno, saved) }));
     return [{ ...base, item_sno: 0, split_no: 0, ...keep(saved.find(x => !x.item_sno)), consignee_code: ind.cons || '', consignee_name: ind.cons_label || '', indentor: ind.indentor || '', pl_code: ind.pl || '',
       description: ind.item || '', qty_text: ind.qty || '', value: ind.value ?? null, fetched_at: rec ? new Date(rec.fetched_at).toISOString() : null,
       fetch_error: rec?.error || '', ...pvFields(preview, 0, saved) }];

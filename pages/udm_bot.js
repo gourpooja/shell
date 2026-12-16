@@ -363,7 +363,7 @@ const isGameOver = l => !!l.game_over || subOf(l.sub_item_id)?.status === 'Bill 
 
 // the case as the extension last read it, or rebuilt from the saved lines
 function recFromSaved(rows) {
-  const parts = rows.filter(r => r.item_sno > 0);
+  const parts = rows.filter(r => r.item_sno > 0 && r.fetched_at);   // lines made from the View Demand page alone are not a case history
   if (!parts.length) return null;
   const cases = {}, items = [];
   for (const r of parts) {
@@ -457,6 +457,7 @@ async function loadDb() {
 const indKey = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 const indTail = s => (indKey(s).match(/(\d{7})$/) || [])[1] || '';
 const indMatch = (shellNo, no) => !!shellNo && (indKey(shellNo) === indKey(no) || (indTail(shellNo) && indTail(shellNo) === indTail(no)));
+let subAt = 0;
 async function loadSubItems() {
   subState = 'loading';
   try {
@@ -472,7 +473,7 @@ async function loadSubItems() {
       (rows || []).forEach(r => info.set(String(r.sub_item_id), r));
     }
     subItems = pd.map(x => ({ ...(info.get(String(x.sub_item_id)) || { sub_item_id: x.sub_item_id }), indent_number: x.indent_number })).filter(s => s.state !== 'Inactive');
-    subState = 'ok';
+    subState = 'ok'; subAt = Date.now();
   } catch (e) { subState = 'error'; subItems = null; }
   render_forwarded();
 }
@@ -667,7 +668,7 @@ function render_forwarded() {
     `<div class="ub-group"><div class="ub-glabel">Match and save</div>` +
     `<button class="ub-b" data-act="matchall" ${sugg ? '' : 'disabled'}>Confirm suggested matches (${sugg})</button>` +
     `<button class="ub-b save" data-act="savecases" ${un ? '' : 'disabled'}>Save to database (${un})</button>` +
-    `<button class="ub-b ghost" data-act="reloaddb">Reload saved</button></div></div>${hint}` +
+    `<button class="ub-b ghost" data-act="reloaddb" title="Read the saved lines and the Shell sub-items again (after mapping indent numbers in Shell)">Reload saved + sub-items</button></div></div>${hint}` +
     `<div class="ub-filters"><label>Consignee <select id="ub-g-cons">${opt('', 'All', FF.cons)}${[...cons].filter(([c]) => c).map(([c, l]) => opt(c, `${c} ${l.split(',')[0]}`, FF.cons)).join('')}</select></label>` +
     `<label>Stage <select id="ub-g-stage">${opt('', 'All', FF.stage)}${STAGES.map(s => opt(s, `${s} (${lines.filter(l => stageOf(l) === s).length})`, FF.stage)).join('')}</select></label>` +
     `<label>Show <select id="ub-g-con">${opt('active', 'Concerned indents', FF.con)}${opt('non', 'Non-Concern indents', FF.con)}${opt('all', 'All', FF.con)}</select></label>` +
@@ -699,7 +700,10 @@ function render_forwarded_rows() {
   S.fwdList = list;
 }
 const matchHtml = l => {
-  if (!l.item_sno) return '<td colspan="2"></td>';
+  if (!l.item_sno) {  // parts are known only after the case history is read
+    const n = subItems ? subItems.filter(x => indMatch(x.indent_number, l.indent_no)).length : 0;
+    return `<td colspan="2"><small>${n ? `${n} sub-item(s) in Shell carry this indent no. Fetch case history to get the parts, then match.` : 'Fetch case history first (parts needed)'}</small></td>`;
+  }
   if (l.sub_item_id) return `<td>${esc(l.sub_item_id)}${l.game_over ? ' <b title="Bill passed: nothing more to follow">game over</b>' : ''}</td><td title="matched ${esc(fdate(l.matched_at))} · ${esc(l.match_basis)}">${esc(l.sub_item_name)} ` +
     (l.game_over ? '' : `<button class="ub-b" data-act="unmatch" data-key="${esc(lineKey(l))}" title="Unfreeze this match">✕</button>`) + '</td>';
   if (subState !== 'ok') return '<td colspan="2"><small>' + (subState === 'loading' ? 'reading sub-items…' : '—') + '</small></td>';
@@ -768,7 +772,7 @@ function showTab(name) {
   $('ub-tab-seq').style.display = name === 'seq' ? '' : 'none';
   $('ub-tab-ind').style.display = name === 'ind' ? '' : 'none';
   $('ub-tab-fwd').style.display = name === 'fwd' ? '' : 'none';
-  if (name === 'fwd') { if (dbState === 'idle') loadDb(); if (subState === 'idle') loadSubItems(); }
+  if (name === 'fwd') { if (dbState === 'idle') loadDb(); if (subState === 'idle' || (subState !== 'loading' && Date.now() - subAt > 20000)) loadSubItems(); }  // sub-items mapped in Shell meanwhile are picked up
   root.querySelectorAll('[data-act=tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
 }
 
@@ -1019,7 +1023,7 @@ export async function render(container) {
     else if (act === 'unmatch') setMatch(el.dataset.key, null);
     else if (act === 'usepo') usePoLines(el.dataset.ind, +el.dataset.item, [...el.closest('details').querySelectorAll('input:checked')].map(i => i.value));
     else if (act === 'savecases') { const n = unsaved().length; if (n) warnThen(`save ${n} indent(s) to udm_indent_item`, saveDb); }
-    else if (act === 'reloaddb') loadDb();
+    else if (act === 'reloaddb') { loadDb(); loadSubItems(); }
   });
 
   const wrap = root.querySelector('.ub-wrap');
