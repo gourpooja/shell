@@ -1353,23 +1353,13 @@ async function esSubmitChanges() {
     return;
   }
 
-  // Validate Live Estimate / Submitted On / Vetted On for every 'Edit'
-  // row before writing anything: (1) Live Estimate and Submitted On
-  // must change together; (2) Vetted On can't precede Submitted On.
+  // Validate every 'Edit' row before writing anything: Vetted On can't
+  // precede Submitted On. Live Estimate, Submitted On and Vetted On may
+  // each be changed on their own.
   for (const li of ES.lineItems) {
     if ((ES.actions[li.line_item_id] || 'Retain') !== 'Edit') continue;
     const ev = ES.editValues[li.line_item_id] || {};
-    const origLE = li.live_estimate || 'Abstract';
     const origSO = li.e_submitted_on || '';
-    const leChanged = ev.live_estimate !== undefined && ev.live_estimate !== origLE;
-    const soChanged = ev.e_submitted_on !== undefined && ev.e_submitted_on !== origSO;
-    if (leChanged !== soChanged) {
-      msgEl.style.color = 'var(--accent-red)';
-      msgEl.textContent = `✕ "${li.item_name}": LIVE ESTIMATE and SUBMITTED ON must be changed together.`;
-      btn.disabled = false; btn.textContent = 'SUBMIT CHANGES';
-      showToast('VALIDATION FAILED — SEE MESSAGE BELOW SUBMIT', 'error');
-      return;
-    }
     const effSO = ev.e_submitted_on ?? origSO;
     const effVO = ev.e_vetted_on ?? (li.e_vetted_on || '');
     if (effVO && effSO && effVO < effSO) {
