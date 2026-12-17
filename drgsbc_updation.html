@@ -128,12 +128,12 @@ thead .pd-th{background-color:var(--bg-panel);background-image:linear-gradient(v
 .f-select option{background:var(--bg-panel);}
 /* Edit Sanction: hide LIVE ESTIMATE/SUBMITTED ON/VETTED ON columns
    unless "EDIT ESTIMATE" is checked. */
-#es_items_table.es-hide-estimate th:nth-child(10),
 #es_items_table.es-hide-estimate th:nth-child(11),
 #es_items_table.es-hide-estimate th:nth-child(12),
-#es_items_table.es-hide-estimate td:nth-child(10),
+#es_items_table.es-hide-estimate th:nth-child(13),
 #es_items_table.es-hide-estimate td:nth-child(11),
-#es_items_table.es-hide-estimate td:nth-child(12){display:none;}
+#es_items_table.es-hide-estimate td:nth-child(12),
+#es_items_table.es-hide-estimate td:nth-child(13){display:none;}
 .btn-save-settings{background:var(--accent-blue);border:none;color:var(--bg-dark);font-family:Rajdhani,sans-serif;font-weight:700;font-size:13px;letter-spacing:2px;padding:10px 24px;cursor:pointer;transition:opacity 0.2s;}
 .btn-save-settings:hover{opacity:0.85;}
 .btn-save-settings:disabled{opacity:0.5;cursor:default;}
@@ -466,6 +466,7 @@ if (window.self !== window.top) document.documentElement.classList.add('embedded
                   <th class="pd-th" style="min-width:200px;">ITEM NAME</th>
                   <th class="pd-th" style="min-width:90px;">LI CODE</th>
                   <th class="pd-th">UNIT</th>
+                  <th class="pd-th" style="min-width:110px;">DEPARTMENT</th>
                   <th class="pd-th pd-edit-h">QTY</th>
                   <th class="pd-th pd-edit-h">BASE PRICE</th>
                   <th class="pd-th pd-edit-h">TAX &amp; OTHERS</th>

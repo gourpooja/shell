@@ -989,7 +989,7 @@ async function esLoadAliasBanner(sanctionId, canonicalName) {
 
 async function esFetchLineItems(sanctionId) {
   const tbody = document.getElementById('es_items_body');
-  tbody.innerHTML = '<tr><td colspan="14" style="text-align:center;padding:20px;font-family:\'Share Tech Mono\',monospace;font-size:10px;color:var(--text-muted);">⏳ LOADING LINE ITEMS...</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="16" style="text-align:center;padding:20px;font-family:\'Share Tech Mono\',monospace;font-size:10px;color:var(--text-muted);">⏳ LOADING LINE ITEMS...</td></tr>';
   document.getElementById('es_items_section').style.display = '';
   ES.actions = {}; ES.editValues = {}; ES.newItemSeq = 0; ES.liSanction = {};
 
@@ -999,7 +999,7 @@ async function esFetchLineItems(sanctionId) {
     document.getElementById('es_items_count').textContent = '— ' + ES.lineItems.length + ' ITEMS';
     esRenderLineItems();
   } catch (e) {
-    tbody.innerHTML = `<tr><td colspan="14" style="text-align:center;padding:20px;font-family:'Share Tech Mono',monospace;font-size:10px;color:var(--accent-red);">ERROR: ${e.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="16" style="text-align:center;padding:20px;font-family:'Share Tech Mono',monospace;font-size:10px;color:var(--accent-red);">ERROR: ${e.message}</td></tr>`;
   }
 }
 
@@ -1010,7 +1010,7 @@ async function esFetchLineItems(sanctionId) {
 // to) until the filters narrow back down to exactly one match.
 async function esFetchLineItemsMulti(sanctionRows) {
   const tbody = document.getElementById('es_items_body');
-  tbody.innerHTML = '<tr><td colspan="14" style="text-align:center;padding:20px;font-family:\'Share Tech Mono\',monospace;font-size:10px;color:var(--text-muted);">⏳ LOADING LINE ITEMS...</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="16" style="text-align:center;padding:20px;font-family:\'Share Tech Mono\',monospace;font-size:10px;color:var(--text-muted);">⏳ LOADING LINE ITEMS...</td></tr>';
   document.getElementById('es_items_section').style.display = '';
   ES.actions = {}; ES.editValues = {}; ES.newItemSeq = 0; ES.liSanction = {};
 
@@ -1028,7 +1028,7 @@ async function esFetchLineItemsMulti(sanctionRows) {
       `— ${ES.lineItems.length} ITEMS ACROSS ${sanctionRows.length} SANCTIONS (READ-ONLY — NARROW FILTERS TO EDIT)`;
     esRenderLineItems();
   } catch (e) {
-    tbody.innerHTML = `<tr><td colspan="14" style="text-align:center;padding:20px;font-family:'Share Tech Mono',monospace;font-size:10px;color:var(--accent-red);">ERROR: ${e.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="16" style="text-align:center;padding:20px;font-family:'Share Tech Mono',monospace;font-size:10px;color:var(--accent-red);">ERROR: ${e.message}</td></tr>`;
   }
 }
 
@@ -1078,6 +1078,7 @@ function esRenderLineItems() {
       <td class="pd-ro" style="font-weight:600;color:var(--text-primary);">${li.item_name || '—'}</td>
       <td class="pd-ro muted">${li.li_code || '—'}</td>
       <td class="pd-ro muted">${li.unit || '—'}</td>
+      <td class="pd-ro muted">${li.department || '—'}</td>
       <td class="pd-cell">${isEdit
         ? `<input class="pd-inp" type="number" step="0.01" value="${qty || ''}" style="width:80px;" data-es-edit="qty">`
         : `<span class="pd-ro muted">${qty || '—'}</span>`}</td>
@@ -1228,6 +1229,15 @@ function esAddNewLineItem() {
     <td class="pd-cell"><input class="pd-inp" type="text" id="es_ni_name_${seq}" placeholder="Item name *" style="min-width:160px;"></td>
     <td class="pd-cell"><input class="pd-inp" type="text" id="es_ni_licode_${seq}" value="SW-${liCodePos}" placeholder="SW-${liCodePos}" style="width:80px;"></td>
     <td class="pd-cell"><input class="pd-inp" type="text" id="es_ni_unit_${seq}" list="unitOptions" placeholder="Unit" style="width:70px;"></td>
+    <td class="pd-cell">
+      <select class="pd-inp f-select" id="es_ni_dept_${seq}" style="min-width:100px;font-size:11px;">
+        <option value="Mechanical" selected>Mechanical</option><option value="Civil">Civil</option>
+        <option value="Electrical">Electrical</option><option value="S&amp;T">S&amp;T</option>
+        <option value="TRD">TRD</option><option value="Contingency">Contingency</option>
+        <option value="D&amp;G Charges">D&amp;G Charges</option><option value="EnHM">EnHM</option>
+        <option value="Others">Others</option>
+      </select>
+    </td>
     <td class="pd-cell"><input class="pd-inp" type="number" step="0.01" id="es_ni_qty_${seq}"  placeholder="0" style="width:80px;" data-es-new-calc="${seq}"></td>
     <td class="pd-cell"><input class="pd-inp" type="number" step="0.01" id="es_ni_base_${seq}" placeholder="0.00" style="width:90px;" data-es-new-calc="${seq}"></td>
     <td class="pd-cell"><input class="pd-inp" type="number" step="0.01" id="es_ni_tax_${seq}"  placeholder="18% GST" title="Fills as 18% of Base Price. Type to override; clear to go back to 18%." style="width:90px;" data-es-new-calc="${seq}"></td>
@@ -1461,6 +1471,8 @@ async function esSubmitChanges() {
       toInsert.push({
         sanction_id: ES.filtered.sanction_id,
         item_name: name,
+        item_description: name,
+        department: document.getElementById(`es_ni_dept_${seq}`)?.value || 'Mechanical',
         // Can be duplicate, can be null — pre-filled incrementally but
         // freely overwritable, same convention as New Sanction.
         li_code: (document.getElementById(`es_ni_licode_${seq}`)?.value || '').trim() || null,
@@ -1469,6 +1481,7 @@ async function esSubmitChanges() {
         base_price: parseFloat(document.getElementById(`es_ni_base_${seq}`)?.value) || 0,
         tax_and_others: parseFloat(document.getElementById(`es_ni_tax_${seq}`)?.value) || 0,
         unit_price: parseFloat(document.getElementById(`es_ni_up_${seq}`)?.value) || 0,
+        unit_rate: parseFloat(document.getElementById(`es_ni_up_${seq}`)?.value) || 0,
         total_value: parseFloat(document.getElementById(`es_ni_total_${seq}`)?.value) || 0,
         processing_depot: document.getElementById(`es_ni_pdepot_${seq}`)?.value || ES.filtered.processing_depot || 'SBC',
         live_estimate: document.getElementById(`es_ni_liveest_${seq}`)?.value || 'Abstract',
