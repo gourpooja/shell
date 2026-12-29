@@ -632,6 +632,323 @@ document.getElementById('lineItemsContainer').addEventListener('click', (e) => {
 });
 document.getElementById('ns_add_item_btn').addEventListener('click', () => addLineItemUI());
 
+/* ================================================================
+   NEW SANCTION — CSV LOADER
+   ================================================================
+   Loads a sanction (header + line items + optional sub-items) from a
+   CSV into the form above for review; nothing is written until the
+   person clicks SUBMIT SANCTION. Only the exact column names below are
+   accepted (use the TEMPLATE button for a ready-made file).
+
+   Header columns (read from the first row that has a value):
+     under_power, location, sanction_detail, sanctioned_on,
+     sanction_year, allocation, wid, plan_head, original_sanction_name
+   Line item columns (one row per line item):
+     item_name*, li_code, processing_depot*, department, unit*, qty*,
+     base_price*, tax_and_others (blank = 18% of base), live_estimate,
+     e_submitted_on, e_vetted_on
+   Sub-item columns (all optional):
+     sub_item_name, sub_description, make_model, capacity,
+     sanctioned_cost, vetted_cost, consignee_depot,
+     sub_qty, sub_base_price, sub_tax
+   Blank sub-item values default from the line item: name and
+   description = item name, qty/price = line item's, sanctioned and
+   vetted cost = total, consignee depot = processing depot.
+   A row with a blank item_name adds another sub-item to the line item
+   above it (needs sub_item_name, sub_qty, sub_base_price; the line
+   item's own row must then give sub_qty and sub_base_price too).
+   ================================================================ */
+const NS_DEPOTS = ['SBC', 'YPR', 'SMVB', 'SGT', 'BAND', 'SBC-HQ'];
+const NS_DEPTS = ['Mechanical', 'Civil', 'Electrical', 'S&T', 'TRD', 'Contingency', 'D&G Charges', 'EnHM', 'Others'];
+const NS_ALLOCS = ['CAP', 'DRF', 'DF1', 'DF2', 'DF3', 'RRSK', 'Deposit', 'EBR', 'Revenue'];
+const NS_ESTS = ['Abstract', 'Detailed', 'Revised', 'M-Modified'];
+const NS_CSV_HEADER_COLS = ['under_power', 'location', 'sanction_detail', 'sanctioned_on', 'sanction_year', 'allocation', 'wid', 'plan_head', 'original_sanction_name'];
+const NS_CSV_LI_COLS = ['item_name', 'li_code', 'processing_depot', 'department', 'unit', 'qty', 'base_price', 'tax_and_others', 'live_estimate', 'e_submitted_on', 'e_vetted_on'];
+const NS_CSV_SUB_COLS = ['sub_item_name', 'sub_description', 'make_model', 'capacity', 'sanctioned_cost', 'vetted_cost', 'consignee_depot', 'sub_qty', 'sub_base_price', 'sub_tax'];
+const NS_CSV_ALL_COLS = [...NS_CSV_HEADER_COLS, ...NS_CSV_LI_COLS, ...NS_CSV_SUB_COLS];
+const NS_CSV_REQUIRED = ['item_name', 'processing_depot', 'unit', 'qty', 'base_price'];
+const NS_GST = 0.18;
+
+// state of the last loaded CSV: specs[lineItemDomId] = [sub-item spec, ...]
+let NS_CSV = { active: false, specs: {} };
+
+function nsCsvParse(text) {
+  const rows = []; let row = [], cur = '', q = false;
+  text = String(text).replace(/^\uFEFF/, '');
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') { if (text[i + 1] === '"') { cur += '"'; i++; } else q = false; }
+      else cur += c;
+    } else if (c === '"') q = true;
+    else if (c === ',') { row.push(cur); cur = ''; }
+    else if (c === '\n' || c === '\r') {
+      if (c === '\r' && text[i + 1] === '\n') i++;
+      row.push(cur); cur = '';
+      rows.push(row); row = [];
+    } else cur += c;
+  }
+  if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+  return rows.filter(r => r.some(x => String(x).trim() !== ''));
+}
+
+function nsCsvDate(s) {
+  s = String(s || '').trim();
+  let m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(s), y, mo, d;
+  if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+  else if ((m = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(s))) { d = +m[1]; mo = +m[2]; y = +m[3]; }
+  else return null;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
+  return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+const nsR2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
+
+// Pure: CSV text -> { errors: [], header: {}, items: [ { ...line item, subs: [] } ] }
+function nsCsvBuild(text) {
+  const errors = [], header = {}, items = [];
+  const grid = nsCsvParse(text);
+  if (!grid.length) return { errors: ['The file is empty.'], header, items };
+  const cols = grid[0].map(c => String(c).trim().toLowerCase());
+  const unknown = cols.filter(c => !NS_CSV_ALL_COLS.includes(c));
+  const missing = NS_CSV_REQUIRED.filter(c => !cols.includes(c));
+  const dup = cols.filter((c, i) => cols.indexOf(c) !== i);
+  if (unknown.length) errors.push('Unknown column(s): ' + unknown.join(', '));
+  if (missing.length) errors.push('Missing required column(s): ' + missing.join(', '));
+  if (dup.length) errors.push('Repeated column(s): ' + [...new Set(dup)].join(', '));
+  if (errors.length) return { errors, header, items };
+  if (grid.length < 2) return { errors: ['The file has a header row but no data rows.'], header, items };
+
+  const num = (v, label, rn, { min = 0, gt = false } = {}) => {
+    if (v === '') return null;
+    const n = Number(String(v).replace(/,/g, ''));
+    if (!isFinite(n)) { errors.push(`Row ${rn}: ${label} "${v}" is not a number.`); return null; }
+    if (gt ? n <= min : n < min) errors.push(`Row ${rn}: ${label} must be ${gt ? 'greater than' : 'at least'} ${min}.`);
+    return n;
+  };
+  const oneOf = (v, list, label, rn) => {
+    v = v || '';
+    if (v === '') return '';
+    const hit = list.find(x => x.toLowerCase() === v.toLowerCase());
+    if (!hit) errors.push(`Row ${rn}: ${label} "${v}" is not one of ${list.join(', ')}.`);
+    return hit || '';
+  };
+
+  let cur = null;
+  grid.slice(1).forEach((cells, idx) => {
+    const rn = idx + 2;
+    const r = {};
+    cols.forEach((c, i) => { r[c] = String(cells[i] ?? '').trim(); });
+
+    // header values: first non-empty wins, conflicting repeats are an error
+    NS_CSV_HEADER_COLS.forEach(c => {
+      if (!r[c]) return;
+      if (header[c] === undefined) header[c] = r[c];
+      else if (header[c] !== r[c]) errors.push(`Row ${rn}: ${c} "${r[c]}" differs from "${header[c]}" given earlier — give header values once.`);
+    });
+
+    const sub = {
+      sub_item_name: r.sub_item_name || '', description: r.sub_description || '',
+      make_model: r.make_model || '', capacity: r.capacity || '',
+      sanctioned_cost: num(r.sanctioned_cost || '', 'sanctioned_cost', rn),
+      vetted_cost: num(r.vetted_cost || '', 'vetted_cost', rn),
+      consignee_depot: oneOf(r.consignee_depot || '', NS_DEPOTS, 'consignee_depot', rn),
+      sub_qty: num(r.sub_qty || '', 'sub_qty', rn, { gt: true }),
+      sub_base_price: num(r.sub_base_price || '', 'sub_base_price', rn),
+      sub_tax: num(r.sub_tax || '', 'sub_tax', rn),
+    };
+
+    if (!r.item_name) {                       // continuation row = extra sub-item
+      const stray = NS_CSV_LI_COLS.filter(c => c !== 'item_name' && r[c]);
+      if (!cur) { errors.push(`Row ${rn}: item_name is blank and there is no line item above to add a sub-item to.`); return; }
+      if (stray.length) errors.push(`Row ${rn}: a sub-item-only row must leave line item columns blank (${stray.join(', ')}).`);
+      if (!sub.sub_item_name) errors.push(`Row ${rn}: sub_item_name is required on an extra sub-item row.`);
+      if (sub.sub_qty === null) errors.push(`Row ${rn}: sub_qty is required on an extra sub-item row.`);
+      if (sub.sub_base_price === null) errors.push(`Row ${rn}: sub_base_price is required on an extra sub-item row.`);
+      cur.subs.push(sub);
+      return;
+    }
+
+    const li = {
+      row: rn, item_name: r.item_name, li_code: r.li_code || '',
+      processing_depot: oneOf(r.processing_depot, NS_DEPOTS, 'processing_depot', rn),
+      department: oneOf(r.department, NS_DEPTS, 'department', rn) || 'Mechanical',
+      unit: r.unit, qty: num(r.qty, 'qty', rn, { gt: true }), base_price: num(r.base_price, 'base_price', rn),
+      tax_and_others: num(r.tax_and_others || '', 'tax_and_others', rn),
+      live_estimate: oneOf(r.live_estimate || '', NS_ESTS, 'live_estimate', rn),
+      e_submitted_on: '', e_vetted_on: '', subs: [sub],
+    };
+    if (!r.processing_depot) errors.push(`Row ${rn}: processing_depot is required.`);
+    if (!r.unit) errors.push(`Row ${rn}: unit is required.`);
+    if (!r.qty) errors.push(`Row ${rn}: qty is required.`);
+    if (r.base_price === '') errors.push(`Row ${rn}: base_price is required.`);
+    ['e_submitted_on', 'e_vetted_on'].forEach(c => {
+      if (!r[c]) return;
+      const d = nsCsvDate(r[c]);
+      if (!d) errors.push(`Row ${rn}: ${c} "${r[c]}" is not a valid date (use yyyy-mm-dd or dd-mm-yyyy).`);
+      else li[c] = d;
+    });
+    if (li.e_submitted_on && li.e_vetted_on && li.e_vetted_on < li.e_submitted_on) errors.push(`Row ${rn}: e_vetted_on is earlier than e_submitted_on.`);
+    items.push(li); cur = li;
+  });
+
+  // line items that have extra sub-items must say how much their first sub-item is
+  items.forEach(li => {
+    if (li.subs.length > 1 && (li.subs[0].sub_qty === null || li.subs[0].sub_base_price === null)) {
+      errors.push(`Row ${li.row}: this line item has extra sub-item rows, so its own row must also give sub_qty and sub_base_price.`);
+    }
+  });
+
+  // header checks
+  if (header.sanction_detail && header.sanction_detail.length > 30) errors.push(`sanction_detail is ${header.sanction_detail.length} characters (maximum 30).`);
+  if (header.location) { const l = oneOf(header.location, NS_DEPOTS, 'location', '-'); header.location = l; }
+  if (header.allocation) header.allocation = oneOf(header.allocation, NS_ALLOCS, 'allocation', '-') || '';
+  if (header.sanctioned_on) { const d = nsCsvDate(header.sanctioned_on); if (!d) errors.push(`sanctioned_on "${header.sanctioned_on}" is not a valid date (use yyyy-mm-dd or dd-mm-yyyy).`); else header.sanctioned_on = d; }
+  if (header.sanction_year && !/^\d{4}-\d{2}$/.test(header.sanction_year)) errors.push(`sanction_year "${header.sanction_year}" must look like 2026-27.`);
+  if (header.plan_head && !isFinite(Number(header.plan_head))) errors.push(`plan_head "${header.plan_head}" must be a number.`);
+  if (!items.length) errors.push('No line items found (every row has a blank item_name).');
+  return { errors: errors.map(e => e.replace(/ "-": /, ' ')), header, items };
+}
+
+// Builds the full sub-item payloads for one line item. Used at submit time
+// so defaults follow whatever the form shows then (e.g. an edited qty).
+function nsBuildSubs(specs, li, underPower) {
+  return (specs && specs.length ? specs : [{}]).map(s => {
+    const qty = s.sub_qty != null ? s.sub_qty : li.qty;
+    const base = s.sub_base_price != null ? s.sub_base_price : li._base;
+    const tax = s.sub_tax != null ? s.sub_tax : (s.sub_base_price != null ? nsR2(base * NS_GST) : li._tax);
+    const up = nsR2(base + tax);
+    const total = nsR2(qty * up);
+    return {
+      sub_item_name: s.sub_item_name || li.item_name,
+      item_description: s.description || li.item_name,
+      make_model: s.make_model || null,
+      capacity: s.capacity || null,
+      sanctioned_cost: s.sanctioned_cost != null ? s.sanctioned_cost : total,
+      vetted_cost: s.vetted_cost != null ? s.vetted_cost : total,
+      consignee_depot: s.consignee_depot || li._consignee_depot,
+      processing_depot: li._processing_depot,
+      unit: li.unit, qty, base_price: base, tax_and_others: tax, unit_price: up, total_value: total,
+      status: 'Indent Under Prep', under_power: underPower || '', state: 'Active',
+    };
+  });
+}
+
+function nsCsvShowErrors(list) {
+  const el = document.getElementById('ns_csv_msg');
+  const shown = list.slice(0, 15).map(e => `<div>✕ ${e.replace(/</g, '&lt;')}</div>`).join('');
+  el.style.color = 'var(--accent-red)';
+  el.innerHTML = `<div style="margin-bottom:4px;">CSV NOT LOADED — ${list.length} problem(s). Nothing on the form was changed.</div>${shown}` +
+    (list.length > 15 ? `<div>…and ${list.length - 15} more.</div>` : '');
+  document.getElementById('ns_csv_bar').style.display = 'block';
+}
+
+function nsCsvClear() {
+  NS_CSV = { active: false, specs: {} };
+  const bar = document.getElementById('ns_csv_bar');
+  if (bar) bar.style.display = 'none';
+}
+
+function nsCsvApply(text) {
+  const res = nsCsvBuild(text);
+  if (res.errors.length) { nsCsvShowErrors(res.errors); return false; }
+  const { header, items } = res;
+
+  const hasData = [...document.querySelectorAll('#lineItemsContainer [id^="itemName_"]')].some(e => e.value.trim());
+  if (hasData && typeof confirm === 'function' && !confirm('Replace the line items currently on the form with the CSV contents?')) return false;
+
+  // header fields
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined && v !== '') el.value = v; };
+  setVal('sancUnderPower', header.under_power);
+  setVal('sancDepot', header.location);
+  setVal('sancDetail', header.sanction_detail);
+  setVal('sancAllocation', header.allocation);
+  setVal('sancWid', header.wid);
+  setVal('sancPlanHead', header.plan_head);
+  setVal('sancOriginalName', header.original_sanction_name);
+  if (header.sanctioned_on) { setVal('sancDate', header.sanctioned_on); updateDateDisplay(); }
+  if (header.sanction_year) {
+    const sel = document.getElementById('sancYear');
+    if (![...sel.options].some(o => o.value === header.sanction_year)) {
+      const o = document.createElement('option'); o.value = o.textContent = header.sanction_year; sel.appendChild(o);
+    }
+    sel.value = header.sanction_year;
+  }
+
+  // line items
+  const container = document.getElementById('lineItemsContainer');
+  container.innerHTML = ''; lineItemCount = 0; totalItemsRendered = 0;
+  NS_CSV = { active: true, specs: {} };
+  let anyEstimate = false, subCount = 0;
+  const warnings = [];
+  items.forEach(li => {
+    addLineItemUI();
+    const id = lineItemCount;
+    const set = (n, v) => { const el = document.getElementById(`${n}_${id}`); if (el) el.value = v; };
+    set('itemName', li.item_name);
+    if (li.li_code) set('itemLiCode', li.li_code);
+    set('itemProcDepot', li.processing_depot);
+    set('itemDept', li.department);
+    set('itemUnit', li.unit);
+    set('itemQty', li.qty);
+    set('itemBase', li.base_price);
+    set('itemTax', li.tax_and_others != null ? li.tax_and_others : nsR2(li.base_price * NS_GST));
+    if (li.live_estimate) set('itemLiveEst', li.live_estimate);
+    if (li.e_submitted_on) set('itemSubmitOn', li.e_submitted_on);
+    if (li.e_vetted_on) set('itemVettedOn', li.e_vetted_on);
+    if (li.live_estimate || li.e_submitted_on || li.e_vetted_on) anyEstimate = true;
+    calcRow(id);
+    NS_CSV.specs[id] = li.subs;
+    subCount += li.subs.length;
+    if (li.subs.length > 1) {
+      const lt = nsR2(li.qty * (li.base_price + (li.tax_and_others != null ? li.tax_and_others : li.base_price * NS_GST)));
+      const subs = nsBuildSubs(li.subs, { item_name: li.item_name, qty: li.qty, _base: li.base_price, _tax: li.tax_and_others || 0, unit: li.unit, _consignee_depot: li.processing_depot, _processing_depot: li.processing_depot }, '');
+      const st = nsR2(subs.reduce((a, s) => a + s.total_value, 0));
+      if (Math.abs(st - lt) > 1) warnings.push(`"${li.item_name}": sub-items total Rs.${st.toLocaleString('en-IN')} but the line item total is Rs.${lt.toLocaleString('en-IN')}.`);
+    }
+  });
+  const tog = document.getElementById('editEstimateToggle');
+  if (tog) { tog.checked = anyEstimate; toggleEditEstimate(anyEstimate); }
+  calcHeaderTotal();
+
+  document.getElementById('ns_csv_si_toggle').checked = true;
+  const msg = document.getElementById('ns_csv_msg');
+  msg.style.color = 'var(--accent-green)';
+  msg.innerHTML = `✓ CSV LOADED — ${items.length} line item(s), ${subCount} sub-item(s). Review the form below, then click SUBMIT SANCTION.` +
+    warnings.map(w => `<div style="color:var(--accent-gold);">⚠ ${w.replace(/</g, '&lt;')}</div>`).join('');
+  document.getElementById('ns_csv_bar').style.display = 'block';
+  return true;
+}
+
+function nsCsvTemplate() {
+  const q = v => /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  const rows = [
+    NS_CSV_ALL_COLS,
+    ['Mechanical Store Refurbishment', 'SBC', 'Pit line works', '2026-12-01', '2026-27', 'CAP', 'WID-1234', '2100', 'Full title as per RB letter',
+      'Heavy Duty Racking System', 'SW-1', 'SBC', 'Mechanical', 'Set', '2', '100000', '', 'Abstract', '2026-12-01', '', '', '', 'Make X', '5 T', '', '', '', '', '', ''],
+    ['', '', '', '', '', '', '', '', '', 'Two-part item', 'SW-2', 'SBC', 'Mechanical', 'Nos', '3', '50000', '', '', '', '', 'Part A', 'Part A description', '', '', '', '', 'YPR', '1', '50000', ''],
+    ['', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 'Part B', 'Part B description', '', '', '', '', 'YPR', '2', '50000', ''],
+  ];
+  const csv = '\uFEFF' + rows.map(r => r.map(q).join(',')).join('\r\n') + '\r\n';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  a.download = 'new_sanction_template.csv';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+document.getElementById('ns_csv_btn').addEventListener('click', () => document.getElementById('ns_csv_file').click());
+document.getElementById('ns_csv_tpl').addEventListener('click', nsCsvTemplate);
+document.getElementById('ns_csv_file').addEventListener('change', async (e) => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  if (!/\.csv$/i.test(f.name)) { nsCsvShowErrors(['Only .csv files are accepted (save from Excel as "CSV (Comma delimited)").']); return; }
+  try { nsCsvApply(await f.text()); }
+  catch (err) { nsCsvShowErrors(['Could not read the file: ' + err.message]); }
+});
+
 async function submitSanction() {
   const underPower = document.getElementById('sancUnderPower').value.trim();
   const detail      = document.getElementById('sancDetail').value.trim();
@@ -654,7 +971,9 @@ async function submitSanction() {
     const _qty   = parseFloat(document.getElementById(`itemQty_${id}`)?.value)   || 0;
     const _price = parseFloat(document.getElementById(`itemPrice_${id}`)?.value) || 0;
     const _total = parseFloat(document.getElementById(`itemTotal_${id}`)?.value) || (_qty * _price) || 0;
-    lineItems.push({
+    const _baseP = parseFloat(document.getElementById(`itemBase_${id}`)?.value) || 0;
+    const _taxP  = parseFloat(document.getElementById(`itemTax_${id}`)?.value)  || 0;
+    const _liRec = {
       item_name: liName,
       item_description: liName,
       unit: (document.getElementById(`itemUnit_${id}`)?.value || '').trim(),
@@ -666,13 +985,23 @@ async function submitSanction() {
       live_estimate: document.getElementById(`itemLiveEst_${id}`)?.value || 'Abstract',
       e_submitted_on: document.getElementById(`itemSubmitOn_${id}`)?.value || date || null,
       e_vetted_on: document.getElementById(`itemVettedOn_${id}`)?.value || null,
+      processing_depot: document.getElementById(`itemProcDepot_${id}`)?.value || 'SBC',
       _processing_depot: document.getElementById(`itemProcDepot_${id}`)?.value || 'SBC',
       _consignee_depot: document.getElementById(`itemProcDepot_${id}`)?.value || 'SBC',
       _vetted_cost: _total,
       // Can be duplicate, can be null — pre-filled with an incremental
       // default (SW-1, SW-2, ...) but freely editable/overwritable.
       li_code: (document.getElementById(`itemLiCode_${id}`)?.value || '').trim() || null,
-    });
+      base_price: _baseP,
+      tax_and_others: _taxP,
+      unit_price: _price,
+      _base: _baseP, _tax: _taxP,
+    };
+    // CSV mode: record full sub-items (description, costs, consignee depot...)
+    if (NS_CSV.active && document.getElementById('ns_csv_si_toggle')?.checked) {
+      _liRec._subs = nsBuildSubs(NS_CSV.specs[id], _liRec, underPower);
+    }
+    lineItems.push(_liRec);
   });
 
   const plan_head_val = document.getElementById('sancPlanHead')?.value?.trim() || '';
@@ -729,6 +1058,8 @@ async function submitSanction() {
         document.getElementById('sancWid').value = '';
         document.getElementById('sancTotalCost').value = '';
         document.getElementById('lineItemsContainer').innerHTML = '';
+        lineItemCount = 0; totalItemsRendered = 0;
+        nsCsvClear();
         addLineItemUI();
         statusEl.textContent = '';
       }, 2500);
@@ -764,12 +1095,17 @@ async function nsCreateSanction(sanctionData, lineItems) {
     const itemsForLI = lineItems.map(li => {
       const clean = { ...li, sanction_id: newSanctionId };
       delete clean._processing_depot; delete clean._consignee_depot; delete clean._vetted_cost;
+      delete clean._subs; delete clean._base; delete clean._tax;
       return clean;
     });
     const liResult = await nxFetch('sanction_line_item', { method: 'POST', body: itemsForLI, prefer: 'return=representation' });
 
     if (Array.isArray(liResult) && liResult.length === lineItems.length) {
-      const subItems = liResult.map((liRow, idx) => ({
+      // Sub-items from the CSV loader (full detail), else the plain default one.
+      const csvSubs = lineItems.some(l => l._subs)
+        ? liResult.flatMap((liRow, idx) => (lineItems[idx]._subs || []).map(s => ({ ...s, line_item_id: liRow.line_item_id })))
+        : null;
+      const subItems = csvSubs || liResult.map((liRow, idx) => ({
         line_item_id: liRow.line_item_id,
         sub_item_name: lineItems[idx].item_name,
         consignee_depot: lineItems[idx]._consignee_depot || 'SBC',
@@ -2655,7 +2991,10 @@ function siAddRow(prefill = {}) {
 
   card.innerHTML = `
     ${badge}
-    <button data-si-action="remove-row" data-seq="${seq}" style="position:absolute;top:12px;right:14px;background:none;border:none;color:var(--accent-red);cursor:pointer;font-family:'Share Tech Mono',monospace;font-size:10px;">&#x2716; REMOVE</button>
+    <div style="position:absolute;top:12px;right:14px;display:flex;gap:16px;align-items:center;">
+      ${isEdit ? `<button data-si-action="duplicate-row" data-seq="${seq}" title="Add a new sub-item with the same details and zero quantity" style="background:none;border:none;color:var(--accent-cyan);cursor:pointer;font-family:'Share Tech Mono',monospace;font-size:10px;">&#x29C9; DUPLICATE</button>` : ''}
+      <button data-si-action="remove-row" data-seq="${seq}" style="background:none;border:none;color:var(--accent-red);cursor:pointer;font-family:'Share Tech Mono',monospace;font-size:10px;">&#x2716; REMOVE</button>
+    </div>
 
     <div style="display:grid;grid-template-columns:22fr 28fr 10fr 8fr 10fr 12fr;gap:8px;margin-bottom:10px;min-width:0;">
       <div class="form-group" style="min-width:0;">
@@ -2730,7 +3069,25 @@ document.getElementById('si_rows_wrap').addEventListener('input', (e) => {
   if (e.target.dataset.siCalc) siCalcRow(e.target.dataset.siCalc);
   else if (e.target.dataset.siCostmatch) siUpdateCostMatch();
 });
+// Copies a row's current values into a NEW sub-item row with qty 0 (so total
+// and vetted cost start at 0); name, description, make, capacity, consignee
+// depot, unit, prices and sanctioned cost carry over.
+function siDuplicateRow(seq) {
+  const g = (n) => document.getElementById(`sir_${n}_${seq}`)?.value ?? '';
+  siAddRow({
+    sub_item_name: g('name'), item_description: g('desc'),
+    make_model: g('make'), capacity: g('cap'), consignee_depot: g('cdepot'),
+    sanctioned_cost: g('sc'), unit: g('unit'),
+    qty: 0, base_price: g('base'), tax_and_others: g('tax'), vetted_cost: 0,
+  });
+  const card = document.getElementById('si_rows_wrap').lastElementChild;
+  card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  document.getElementById(`sir_qty_${SI.rowSeq}`)?.focus();
+  showToast('DUPLICATED — SET THE QUANTITY');
+}
 document.getElementById('si_rows_wrap').addEventListener('click', (e) => {
+  const dup = e.target.closest('[data-si-action="duplicate-row"]');
+  if (dup) { siDuplicateRow(dup.dataset.seq); return; }
   const btn = e.target.closest('[data-si-action="remove-row"]');
   if (btn) siRemoveRow(btn.closest('.table-panel').id, parseInt(btn.dataset.seq, 10), btn.dataset.seq && document.getElementById(`sir_editid_${btn.dataset.seq}`)?.value);
 });

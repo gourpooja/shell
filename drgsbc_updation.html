@@ -375,8 +375,18 @@ if (window.self !== window.top) document.documentElement.classList.add('embedded
                 <input type="checkbox" id="editEstimateToggle" style="accent-color:var(--accent-cyan);">
                 EDIT ESTIMATE
               </label>
+              <button class="btn-fetch" id="ns_csv_tpl" type="button" title="Download a sample CSV in the accepted format">CSV TEMPLATE</button>
+              <button class="btn-fetch" id="ns_csv_btn" type="button" title="Load header, line items and sub-items from a CSV file">&#11014; LOAD CSV</button>
+              <input type="file" id="ns_csv_file" accept=".csv,text/csv" style="display:none">
               <button class="btn-fetch" id="ns_add_item_btn" type="button">+ ADD ITEM</button>
             </div>
+          </div>
+          <div id="ns_csv_bar" style="display:none;margin-bottom:12px;padding:10px 12px;border:1px solid var(--border-accent);font-family:'Share Tech Mono',monospace;font-size:10px;">
+            <div id="ns_csv_msg" style="line-height:1.6;"></div>
+            <label style="display:flex;align-items:center;gap:6px;margin-top:8px;color:var(--text-secondary);cursor:pointer;letter-spacing:1px;" title="Untick to save only line items, with the plain default sub-item">
+              <input type="checkbox" id="ns_csv_si_toggle" checked style="accent-color:var(--accent-cyan);">
+              RECORD SUB-ITEMS WITH THEIR LINE ITEMS (description, costs, consignee depot, make, capacity)
+            </label>
           </div>
 
           <datalist id="unitOptions">
