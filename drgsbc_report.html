@@ -27,6 +27,7 @@ html.embedded .topbar{display:none;}
 
 /* ── Page layout: sidebar + main ── */
 .rp-wrap{display:flex;height:calc(100vh - 49px);overflow:hidden;}
+html.embedded .rp-wrap{height:100vh;} /* top bar is hidden inside the Shell */
 
 /* ── Sidebar ── */
 .rp-sidebar{width:240px;min-width:240px;background:var(--bg-panel);border-right:1px solid var(--border);display:flex;flex-direction:column;overflow:hidden;}

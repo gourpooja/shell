@@ -145,6 +145,14 @@ details[open] > summary .caret{ transform:rotate(45deg); }
   border-radius:4px; border:1px solid var(--border-soft); color:var(--muted);
   letter-spacing:1px; white-space:nowrap;
 }
+.up-expand{
+  background:transparent; border:1px solid var(--border-soft); color:var(--accent);
+  font-family:'Share Tech Mono',monospace; font-size:11px; line-height:1;
+  padding:2px 6px; border-radius:4px; cursor:pointer; align-self:center;
+}
+.up-expand:hover{ border-color:var(--accent); background:color-mix(in srgb, var(--accent) 12%, transparent); }
+.label.unnamed{ color:var(--muted); font-style:italic; font-weight:400; }
+.amount.derived{ opacity:.75; }
 .amount{
   font-family:'Share Tech Mono',monospace; font-size:11px; color:var(--accent2);
   margin-left:auto; white-space:nowrap;
@@ -367,6 +375,7 @@ function renderTree(ups){
       <summary>
         <span class="caret"></span>
         <span class="label">${escapeHtml(upName)}</span>
+        <button type="button" class="up-expand" data-up-expand title="Expand / collapse everything under ${escapeHtml(upName)}">&#8645;</button>
         <span class="count">${up.sancCount} SANCTION${up.sancCount===1?'':'S'} · ${up.subCount} SUB-ITEM${up.subCount===1?'':'S'}</span>
       </summary>
       <div class="children">
@@ -381,17 +390,32 @@ function renderSanction(sanc){
   const liEntries = [...sanc.lineItems.entries()]
     .sort((a,b)=> (a[1].meta.item_name||'').localeCompare(b[1].meta.item_name||''));
 
+  // Older sanctions have no original_sanction_name and/or no sanctioned_amount.
+  // Fall back to the first line item's name, and to the sum of line item totals.
+  const rawName = (m.original_sanction_name || '').trim();
+  const firstItem = liEntries.length ? (liEntries[0][1].meta.item_name || '') : '';
+  const shownName = rawName || (firstItem
+    ? firstItem + (liEntries.length > 1 ? ` (+${liEntries.length - 1} more)` : '')
+    : '(no name or items)');
+  const recorded = Number(m.sanctioned_amount) || 0;
+  const derivedSum = liEntries.reduce((a, [, l]) => a + (Number(l.meta.line_total) || 0), 0);
+  const amountHtml = recorded
+    ? `<span class="amount">${fmtMoney(recorded)}</span>`
+    : (derivedSum
+        ? `<span class="amount derived" title="Sanctioned amount is not recorded; this is the sum of the line items">&Sigma; ${fmtMoney(derivedSum)}</span>`
+        : `<span class="amount">—</span>`);
+
   return `
   <details class="node node-sanction">
     <summary>
       <span class="caret"></span>
       <span class="code">${escapeHtml(m.code)}</span>
-      <span class="label">${escapeHtml(m.original_sanction_name||'(unnamed)')}</span>
+      <span class="label${rawName ? '' : ' unnamed'}"${rawName ? '' : ' title="No sanction name recorded; showing the first line item"'}>${escapeHtml(shownName)}</span>
       <span class="tag">${escapeHtml(m.plan_head||'—')}</span>
       <span class="tag">${escapeHtml(m.allocation_type||'—')}</span>
       <span class="tag">${escapeHtml(m.sanction_year||'—')}</span>
       <span class="count">${liEntries.length} ITEM${liEntries.length===1?'':'S'} · ${sanc.subCount} SUB-ITEM${sanc.subCount===1?'':'S'}</span>
-      <span class="amount">${fmtMoney(m.sanctioned_amount)}</span>
+      ${amountHtml}
     </summary>
     <div class="children">
       ${liEntries.map(([liId, li]) => renderLineItem(li)).join('')}
@@ -533,6 +557,19 @@ function applyFilter(term){
   }
   topNodes.forEach(visit);
 }
+
+// Small icon after each Under Power name: expands everything under it
+// (click again, once all are open, to collapse back to its sanctions).
+document.getElementById('treeRoot').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-up-expand]');
+  if (!btn) return;
+  e.preventDefault(); e.stopPropagation();
+  const up = btn.closest('details.node-up');
+  const inner = [...up.querySelectorAll('details')];
+  const allOpen = inner.every(d => d.open);
+  up.open = true;
+  inner.forEach(d => { d.open = !allOpen; });
+});
 
 document.getElementById('btnExpandAll').addEventListener('click', () => {
   document.querySelectorAll('#treeRoot details').forEach(d => d.open = true);
