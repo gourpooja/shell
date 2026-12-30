@@ -1,3 +1,4 @@
+// SHELL-BUILD: 2026-12-30.1
 // ================================================================
 // core/services.js
 // Shared utilities for all shell page modules.
@@ -802,3 +803,27 @@ export function getActiveSession() {
     return null;
   }
 }
+
+/* ================================================================
+   BUILD LABEL — shown in the Shell top bar so it is obvious which
+   copy of the Shell a browser is running, and whether the server is
+   handing out old files. Every delivered file carries a
+   "SHELL-BUILD: <id>" comment; BUILD_FILES lists the ones checked.
+   Bump SHELL_BUILD and the marker in each file you change.
+   ================================================================ */
+export const SHELL_BUILD = '2026-12-30.1';
+const BUILD_FILES = ['index.html', 'core/services.js', 'pages/registry.js', 'drgsbc_updation.js', 'drgsbc_updation.html',
+  'drgsbc_procurement.js', 'drgsbc_procurement.html', 'drgsbc_tree_explorer.html', 'drgsbc_report.html'];
+
+/** Fetches each file fresh from the server (bypassing caches) and reports its marker. */
+export async function shellBuildCheck() {
+  return Promise.all(BUILD_FILES.map(async (file) => {
+    try {
+      const res = await fetch(new URL(file, location.href), { cache: 'no-store' });
+      if (!res.ok) return { file, build: null, note: 'HTTP ' + res.status };
+      const m = /SHELL-BUILD:\s*([\w.\-]+)/.exec(await res.text());
+      return { file, build: m ? m[1] : null, note: m ? '' : 'no marker (old file)' };
+    } catch (e) { return { file, build: null, note: 'unreachable' }; }
+  }));
+}
+
