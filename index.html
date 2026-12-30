@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- SHELL-BUILD: 2026-12-30.1 -->
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -26,6 +27,7 @@
   <div class="shell-brand" id="shellBrand" title="Go to My Space" style="cursor:pointer;">DRGSBC <span>SHELL</span></div>
   <nav class="shell-nav" id="shell-nav"></nav>
   <div class="shell-user-wrap" id="shell-user">
+    <button class="shell-build" id="shellBuild" type="button" title="Which build is this? Click to check the server's files"></button>
     <span class="user-avatar" id="userAvatar"></span>
     <span class="user-name" id="userMetaName"></span>
     <span class="user-role-pill" id="userMetaRole"></span>
@@ -234,6 +236,12 @@
 
 /* ── User badge: avatar + name + role pill + logout + key, all inline ── */
 .shell-user-wrap{margin-left:auto;display:flex;align-items:center;gap:10px;}
+.shell-build{background:transparent;border:1px solid var(--border,#1a3a5c);color:var(--text-muted,#5e7d9a);font-family:'Share Tech Mono',monospace;font-size:9px;letter-spacing:1px;padding:3px 8px;border-radius:3px;cursor:pointer;white-space:nowrap;}
+.shell-build:hover{color:var(--accent-cyan,#00b4d8);border-color:var(--accent-cyan,#00b4d8);}
+.shell-build.warn{color:var(--accent-gold,#ffd60a);border-color:var(--accent-gold,#ffd60a);}
+.shell-build-pop{position:fixed;top:54px;right:16px;z-index:2000;min-width:340px;max-width:92vw;background:var(--bg-panel,#0d1b2a);border:1px solid var(--border-accent,#1f4e79);border-radius:6px;padding:12px 14px;box-shadow:0 8px 24px rgba(0,0,0,.45);font-family:'Share Tech Mono',monospace;font-size:10px;color:var(--text-secondary,#9db4c8);display:none;}
+.shell-build-pop .bp-row{display:flex;justify-content:space-between;gap:16px;padding:2px 0;}
+.shell-build-pop .ok{color:var(--accent-green,#06d6a0);}.shell-build-pop .bad{color:var(--accent-red,#ff3860);}.shell-build-pop .mid{color:var(--accent-gold,#ffd60a);}
 .user-avatar{
   width:32px;height:32px;border-radius:50%;display:flex;align-items:center;justify-content:center;flex-shrink:0;
   font-family:Rajdhani,sans-serif;font-weight:700;font-size:12px;letter-spacing:0.5px;
@@ -270,6 +278,7 @@
 
 <script type="module">
 import { PAGES } from './pages/registry.js';
+import * as _svc from './core/services.js';
 import { getActiveSession, showToast, performLogin, performLogout, changePassword, ROLE_COLOR, getDbConfig, dbConfigParseText, rbacCan } from './core/services.js';
 
 const navEl     = document.getElementById('shell-nav');
@@ -536,6 +545,38 @@ document.getElementById('changePwModalClose').addEventListener('click', closeCha
 changePwModal.addEventListener('click', (e) => { if (e.target === changePwModal) closeChangePasswordModal(); });
 cpSubmitBtn.addEventListener('click', submitChangePassword);
 cpConfirmInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') submitChangePassword(); });
+
+
+// ── Build label: which build is running, and is the server serving old files? ──
+const SHELL_BUILD_ID = _svc.SHELL_BUILD || 'unknown';
+const buildChip = document.getElementById('shellBuild');
+buildChip.textContent = 'BUILD ' + SHELL_BUILD_ID;
+const buildPop = document.createElement('div');
+buildPop.className = 'shell-build-pop';
+document.body.appendChild(buildPop);
+buildChip.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  if (buildPop.style.display === 'block') { buildPop.style.display = 'none'; return; }
+  buildPop.style.display = 'block';
+  buildPop.innerHTML = '<div>Checking files on ' + location.host + ' …</div>';
+  if (typeof _svc.shellBuildCheck !== 'function') {
+    buildPop.innerHTML = '<div class="bad">core/services.js on this server is OLD (no build check) — upload the latest core/services.js.</div>';
+    buildChip.classList.add('warn'); return;
+  }
+  const res = await _svc.shellBuildCheck();
+  const stale = res.filter(r => r.build !== SHELL_BUILD_ID);
+  buildChip.classList.toggle('warn', stale.length > 0);
+  buildPop.innerHTML =
+    '<div class="bp-row"><span>RUNNING</span><b>' + SHELL_BUILD_ID + '</b></div>' +
+    '<div class="bp-row"><span>SERVER</span><span>' + location.host + location.pathname.replace(/[^/]*$/, '') + '</span></div>' +
+    '<div style="border-top:1px solid var(--border);margin:6px 0;"></div>' +
+    res.map(r => '<div class="bp-row"><span>' + r.file + '</span><span class="' + (r.build === SHELL_BUILD_ID ? 'ok' : (r.build ? 'mid' : 'bad')) + '">' +
+      (r.build === SHELL_BUILD_ID ? '✓ ' + r.build : (r.build ? '≠ ' + r.build : '✕ ' + r.note)) + '</span></div>').join('') +
+    '<div style="margin-top:8px;color:var(--text-muted);">' + (stale.length
+      ? '⚠ ' + stale.length + ' file(s) differ from the running build. Upload the missing files to this server, then hard-refresh (Ctrl+F5).'
+      : 'All checked files match this build.') + '</div>';
+});
+document.addEventListener('click', (e) => { if (!buildPop.contains(e.target) && e.target !== buildChip) buildPop.style.display = 'none'; });
 
 function buildNav() {
   navEl.innerHTML = '';

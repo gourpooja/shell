@@ -1,3 +1,4 @@
+// SHELL-BUILD: 2026-12-30.1
 // ================================================================
 // drgsbc_updation.js
 // Logic for the standalone Updation page (drgsbc_updation.html).
@@ -1240,6 +1241,7 @@ function esOnFilterChange() {
   ES.multiMode = true;
   ES.filtered = null;
   document.getElementById('es_header_strip').style.display = 'none';
+  document.getElementById('esh_name_row').style.display = 'none';
   document.getElementById('esh_alias_banner').style.display = 'none';
   document.getElementById('es_add_new_item_btn').style.display = 'none';
   esFetchLineItemsMulti(matches);
@@ -1254,6 +1256,7 @@ function esOnFilterChange() {
 // file-header note: this didn't exist anywhere in v16.)
 function esResetDisplay() {
   document.getElementById('es_header_strip').style.display = 'none';
+  document.getElementById('esh_name_row').style.display = 'none';
   document.getElementById('esh_alias_banner').style.display = 'none';
   document.getElementById('es_items_section').style.display = 'none';
   document.getElementById('es_items_body').innerHTML = '';
@@ -1276,8 +1279,66 @@ function esFillHeaderStrip(s) {
   document.getElementById('esh_cost').textContent = s.sanctioned_amount
     ? 'Rs. ' + Number(s.sanctioned_amount).toLocaleString('en-IN') : '—';
   document.getElementById('es_header_strip').style.display = '';
+  const nameRow = document.getElementById('esh_name_row');
+  const nameInp = document.getElementById('esh_name_input');
+  nameRow.style.display = 'flex';
+  nameInp.value = s.original_sanction_name || '';
+  nameInp.dataset.orig = (s.original_sanction_name || '').trim();
+  document.getElementById('esh_name_save').disabled = true;
+  document.getElementById('esh_name_msg').textContent = '';
   esLoadAliasBanner(s.sanction_id, s.original_sanction_name);
 }
+
+// Edit the sanction's Original Sanction Name. Year-wise aliases are keyed by
+// this name (sanction_alias.canonical_name), so a name shared with other
+// years' sanctions is not renamed here — that would split the alias group.
+document.getElementById('esh_name_input').addEventListener('input', (e) => {
+  document.getElementById('esh_name_save').disabled = e.target.value.trim() === (e.target.dataset.orig || '');
+});
+document.getElementById('esh_name_save').addEventListener('click', async () => {
+  const s = ES.filtered;
+  if (!s) return;
+  const inp = document.getElementById('esh_name_input');
+  const btn = document.getElementById('esh_name_save');
+  const msg = document.getElementById('esh_name_msg');
+  const newName = inp.value.trim();
+  const oldName = (s.original_sanction_name || '').trim();
+  if (newName === oldName) return;
+  const chk = canEditRecord({ plan_head: s.plan_head, processing_depot: null });
+  if (!chk.ok) { msg.style.color = 'var(--accent-red)'; msg.textContent = '✕ ' + chk.reason; return; }
+  if (!newName) { msg.style.color = 'var(--accent-red)'; msg.textContent = '✕ Name cannot be empty'; return; }
+  btn.disabled = true; msg.style.color = 'var(--text-muted)'; msg.textContent = 'Saving…';
+  try {
+    if (oldName) {
+      let shared = 0;
+      try {
+        const al = await nxFetch(`sanction_alias?canonical_name=eq.${encodeURIComponent(oldName)}&select=sanction_id`);
+        shared = (al || []).filter(a => String(a.sanction_id) !== String(s.sanction_id)).length;
+      } catch (e) { /* alias table may not exist — nothing to protect */ }
+      if (shared) {
+        msg.style.color = 'var(--accent-red)';
+        msg.textContent = `✕ This name is shared with ${shared} other year's sanction(s); rename it in the database so the aliases stay linked.`;
+        btn.disabled = false; return;
+      }
+    }
+    await nxFetch(`sanction_header?sanction_id=eq.${s.sanction_id}`,
+      { method: 'PATCH', body: { original_sanction_name: newName }, prefer: 'return=minimal' });
+    if (oldName) {
+      try {
+        await nxFetch(`sanction_alias?sanction_id=eq.${s.sanction_id}&canonical_name=eq.${encodeURIComponent(oldName)}`,
+          { method: 'PATCH', body: { canonical_name: newName }, prefer: 'return=minimal' });
+      } catch (e) { console.warn('alias rename skipped:', e.message); }
+    }
+    s.original_sanction_name = newName;
+    inp.dataset.orig = newName;
+    msg.style.color = 'var(--accent-green)'; msg.textContent = '✓ Saved';
+    showToast('SANCTION NAME SAVED');
+    esLoadAliasBanner(s.sanction_id, newName);
+  } catch (e) {
+    msg.style.color = 'var(--accent-red)'; msg.textContent = '✕ ' + e.message.slice(0, 120);
+    btn.disabled = false;
+  }
+});
 
 async function esLoadAliasBanner(sanctionId, canonicalName) {
   const banner = document.getElementById('esh_alias_banner');
@@ -1860,6 +1921,7 @@ function esResetAll() {
   document.getElementById('es_year').value = '';
   document.getElementById('es_allocation').value = '';
   document.getElementById('es_header_strip').style.display = 'none';
+  document.getElementById('esh_name_row').style.display = 'none';
   document.getElementById('esh_alias_banner').style.display = 'none'; // v16 leaves this stale on reset
   document.getElementById('es_items_section').style.display = 'none';
   document.getElementById('es_add_new_item_btn').style.display = 'none';

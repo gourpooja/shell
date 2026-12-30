@@ -1,3 +1,4 @@
+// SHELL-BUILD: 2026-12-30.1
 // ================================================================
 // pages/registry.js
 // One entry per tab in the shell's top bar.
@@ -17,9 +18,8 @@ export const PAGES = [
   { id: 'updation',      label: 'UPDATION',       module: './pages/updation.js' },
   { id: 'tree_explorer', label: 'TREE EXPLORER',  module: './pages/tree_explorer.js' },
   { id: 'udm_bot',       label: 'UDM-BOT',        module: './pages/udm_bot.js', perm: 'page:udm_bot' },
-  { id: 'reports',       label: 'REPORTS',        module: './pages/report.js', perm: 'page:dash' },
   { id: 'settings',      label: 'SETTINGS',       module: './pages/settings.js' },
 
   // --- Example of what your next entry will look like: ---
-  // { id: 'my_page', label: 'MY PAGE', module: './pages/my_page.js' },
+  // { id: 'reports', label: 'REPORTS', module: './pages/reports.js' },
 ];

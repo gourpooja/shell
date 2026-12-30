@@ -1,3 +1,4 @@
+// SHELL-BUILD: 2026-12-30.1
 // ================================================================
 // drgsbc_procurement.js
 // Logic for the standalone Procurement / Dashboard view
@@ -540,6 +541,28 @@ function exportCSV() {
   showToast('CSV EXPORTED');
 }
 document.getElementById('btnExportCsv').addEventListener('click', exportCSV);
+
+// Same rows and visible columns as the CSV export, as an Excel file.
+async function exportXLSX() {
+  const src = searchData.length ? searchData : (filteredData.length ? filteredData : allData);
+  if (!src.length) { showToast('No data to export.', 'error'); return; }
+  const btn = document.getElementById('btnExportXlsx');
+  const old = btn.innerHTML; btn.disabled = true; btn.textContent = 'BUILDING…';
+  try {
+    const XLSX = await import('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/xlsx.mjs');
+    const cols = allHeaders.filter(h => h !== '_id' && (colSettings[h] || { visible: true }).visible);
+    const aoa = [cols, ...src.map(r => cols.map(h => r[h] ?? ''))];
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    ws['!cols'] = cols.map(h => ({ wch: Math.max(10, Math.min(40, h.length + 4)) }));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Procurement');
+    XLSX.writeFile(wb, `DRGSBC_Procurement_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    showToast('XLSX EXPORTED');
+  } catch (e) {
+    showToast('Could not build the Excel file: ' + e.message, 'error');
+  } finally { btn.disabled = false; btn.innerHTML = old; }
+}
+document.getElementById('btnExportXlsx').addEventListener('click', exportXLSX);
 
 /* ================================================================
    BOOT

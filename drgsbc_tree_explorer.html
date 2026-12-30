@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- SHELL-BUILD: 2026-12-30.1 -->
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -217,6 +218,7 @@ if (new URLSearchParams(location.search).get('embedded') === 'shell') {
   <input type="text" id="searchBox" placeholder="SEARCH: code, item name, sub-item, plan head, depot, team...">
   <button class="btn" id="btnExpandAll">EXPAND ALL</button>
   <button class="btn" id="btnCollapseAll">COLLAPSE ALL</button>
+  <button class="btn" id="btnExportXlsx" style="padding:3px 10px;font-size:10px;" title="Download the whole tree as an Excel sheet">&#11015; XLSX</button>
   <div class="legend" id="legendStatus"></div>
 </div>
 <div class="toolbar" id="toolbar2" style="display:none; border-top:none;">
@@ -335,6 +337,7 @@ async function sbFetch(path){
 }
 
 // ── Tree build ──────────────────────────────────────────────────────
+let TREE_ROWS = [];
 function buildTree(rows){
   const ups = new Map(); // under_power -> { sancs: Map(sanction_id -> {...}) }
   rows.forEach(r => {
@@ -385,13 +388,12 @@ function renderTree(ups){
   }).join('');
 }
 
-function renderSanction(sanc){
+// Older sanctions have no original_sanction_name and/or no sanctioned_amount.
+// Fall back to the first line item's name, and to the sum of line item totals.
+function sanctionInfo(sanc){
   const m = sanc.meta;
   const liEntries = [...sanc.lineItems.entries()]
     .sort((a,b)=> (a[1].meta.item_name||'').localeCompare(b[1].meta.item_name||''));
-
-  // Older sanctions have no original_sanction_name and/or no sanctioned_amount.
-  // Fall back to the first line item's name, and to the sum of line item totals.
   const rawName = (m.original_sanction_name || '').trim();
   const firstItem = liEntries.length ? (liEntries[0][1].meta.item_name || '') : '';
   const shownName = rawName || (firstItem
@@ -399,6 +401,12 @@ function renderSanction(sanc){
     : '(no name or items)');
   const recorded = Number(m.sanctioned_amount) || 0;
   const derivedSum = liEntries.reduce((a, [, l]) => a + (Number(l.meta.line_total) || 0), 0);
+  return { liEntries, rawName, shownName, recorded, derivedSum };
+}
+
+function renderSanction(sanc){
+  const m = sanc.meta;
+  const { liEntries, rawName, shownName, recorded, derivedSum } = sanctionInfo(sanc);
   const amountHtml = recorded
     ? `<span class="amount">${fmtMoney(recorded)}</span>`
     : (derivedSum
@@ -558,6 +566,47 @@ function applyFilter(term){
   topNodes.forEach(visit);
 }
 
+// Excel export of the whole tree (one row per sub-item; items without
+// sub-items and sanctions without items still get a row).
+document.getElementById('btnExportXlsx').addEventListener('click', async (e) => {
+  const btn = e.currentTarget;
+  if (!TREE_ROWS.length) return;
+  const old = btn.innerHTML; btn.disabled = true; btn.textContent = 'BUILDING…';
+  try {
+    const XLSX = await import('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/xlsx.mjs');
+    const n = v => (v === null || v === undefined || v === '' || isNaN(Number(v))) ? '' : Number(v);
+    const head = ['Under Power','Sanction Code','Sanction Name','Plan Head','Allocation','Sanction Year',
+      'Sanctioned Amount (recorded)','Line Items Total','Line Item','Unit','Qty','Line Total',
+      'Sub-Item','Stage','Pending With','Consignee Depot','Sub Qty','Vetted Cost','Total Bills','CO7 No','Payment Date'];
+    const out = [head];
+    const ups = buildTree(TREE_ROWS);
+    [...ups.entries()].sort((a,b)=>a[0].localeCompare(b[0])).forEach(([upName, up]) => {
+      [...up.sancs.entries()].sort((a,b)=>(a[1].meta.code||'').localeCompare(b[1].meta.code||'')).forEach(([, sanc]) => {
+        const m = sanc.meta, info = sanctionInfo(sanc);
+        const base = [upName, m.code||'', info.shownName, m.plan_head||'', m.allocation_type||'', m.sanction_year||'',
+          info.recorded || '', info.derivedSum || ''];
+        if (!info.liEntries.length) { out.push([...base, '','','','','','','','','','','','','']); return; }
+        info.liEntries.forEach(([, li]) => {
+          const lm = li.meta;
+          const lbase = [...base, lm.item_name||'', lm.unit||'', n(lm.line_qty), n(lm.line_total)];
+          if (!li.subItems.length) { out.push([...lbase, '','','','','','','','']); return; }
+          li.subItems.slice().sort((a,b)=>(a.sub_item_name||'').localeCompare(b.sub_item_name||'')).forEach(r => {
+            out.push([...lbase, r.sub_item_name||'', r.process_stage||'Sanctioned', r.pending_with||'', r.consignee_depot||'',
+              n(r.sub_qty), n(r.vetted_cost), n(r.total_bills), r.co7_number||'', r.payment_date||'']);
+          });
+        });
+      });
+    });
+    const ws = XLSX.utils.aoa_to_sheet(out);
+    ws['!cols'] = head.map((h,i) => ({ wch: [2,12,2,10,6,6,14,14,2,8,6,14,2,16,14,10,8,14,8,10,12].includes(0) ? 14 : Math.max(10, Math.min(44, h.length + 4)) }));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Procurement Tree');
+    XLSX.writeFile(wb, `DRGSBC_Tree_${new Date().toISOString().slice(0,10)}.xlsx`);
+  } catch (err) {
+    alert('Could not build the Excel file: ' + err.message);
+  } finally { btn.disabled = false; btn.innerHTML = old; }
+});
+
 // Small icon after each Under Power name: expands everything under it
 // (click again, once all are open, to collapse back to its sanctions).
 document.getElementById('treeRoot').addEventListener('click', (e) => {
@@ -591,6 +640,7 @@ async function loadAndRender(){
 
   try {
     const rows = await sbFetch('master_dashboard_view?select=*&limit=5000');
+    TREE_ROWS = rows;
     statusEl.style.display = 'none';
     document.getElementById('toolbar').style.display = '';
     document.getElementById('toolbar2').style.display = '';
