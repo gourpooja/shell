@@ -1,4 +1,4 @@
-// SHELL-BUILD: 2026-12-30.1
+// SHELL-BUILD: 2026-12-30.2
 // ================================================================
 // core/services.js
 // Shared utilities for all shell page modules.
@@ -811,7 +811,7 @@ export function getActiveSession() {
    "SHELL-BUILD: <id>" comment; BUILD_FILES lists the ones checked.
    Bump SHELL_BUILD and the marker in each file you change.
    ================================================================ */
-export const SHELL_BUILD = '2026-12-30.1';
+export const SHELL_BUILD = '2026-12-30.2';
 const BUILD_FILES = ['index.html', 'core/services.js', 'pages/registry.js', 'drgsbc_updation.js', 'drgsbc_updation.html',
   'drgsbc_procurement.js', 'drgsbc_procurement.html', 'drgsbc_tree_explorer.html', 'drgsbc_report.html'];
 
