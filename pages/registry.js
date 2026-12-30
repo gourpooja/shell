@@ -1,3 +1,4 @@
+// SHELL-BUILD: 2026-12-30.1
 // ================================================================
 // pages/registry.js
 // One entry per tab in the shell's top bar.
