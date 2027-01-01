@@ -99,6 +99,36 @@ td{padding:7px 10px;border-bottom:1px solid rgba(26,58,92,0.3);color:var(--text-
   </div>
 </div>
 
+<div class="page-wrap" id="orphanWrap" style="padding-top:0;">
+  <div class="panel">
+    <div class="panel-title">ORPHAN LINE ITEMS (line items with no sub-item)</div>
+    <div class="row" style="font-size:12px;color:var(--text-muted);">
+      These line items have no sub-item, so they do not appear in Process, Billing or the dashboard views.
+      Tick the ones you want and push ONE sub-item into each, carrying the line item's own name, description,
+      unit, qty, prices and total (vetted / sanctioned cost = total value, consignee depot = processing depot).
+      Nothing is changed until you press PUSH. Dropped line items are ignored.
+    </div>
+    <div class="row">
+      <button class="btn" id="btnOrphanFind">FIND ORPHAN LINE ITEMS</button>
+      <button class="btn btn-danger" id="btnOrphanPush" disabled>PUSH SUB-ITEMS FOR SELECTED</button>
+      <span class="summary-pill" id="orphanPill" style="display:none;"></span>
+    </div>
+    <div class="status-line" id="orphanStatus"></div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr>
+          <th><input type="checkbox" id="orphanAll" title="Select all"></th>
+          <th>#</th><th>SANCTION</th><th>UNDER POWER</th><th>YEAR</th><th>LINE ITEM</th>
+          <th>UNIT</th><th>QTY</th><th>TOTAL VALUE</th><th>PROCESSING DEPOT</th>
+        </tr></thead>
+        <tbody id="orphanBody">
+          <tr><td colspan="10" style="text-align:center;padding:24px;color:var(--text-muted);font-family:'Share Tech Mono',monospace;">CLICK “FIND ORPHAN LINE ITEMS”</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
 <script type="module">
 import { getActiveSession, isAdminRole, nxFetch, getDbConfig, renderAuthGate, showToast } from './core/services.js';
 
@@ -428,7 +458,130 @@ async function apply() {
 document.getElementById('btnAnalyze').addEventListener('click', analyze);
 document.getElementById('btnApply').addEventListener('click', apply);
 
-if (gateOk()) { /* ready */ }
+/* ================================================================
+   ORPHAN LINE ITEMS — line items with no sub-item at all
+   ================================================================ */
+let ORPHANS = [];
+const esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+const numOf = v => { const n = parseFloat(v); return Number.isFinite(n) ? n : 0; };
+const money = v => 'Rs.' + numOf(v).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+
+function orphanSelectedIds() {
+  return [...document.querySelectorAll('#orphanBody input[data-oid]:checked')].map(c => c.dataset.oid);
+}
+function orphanRefreshButtons() {
+  const n = orphanSelectedIds().length;
+  const b = document.getElementById('btnOrphanPush');
+  b.disabled = n === 0;
+  b.textContent = n ? `PUSH SUB-ITEMS FOR SELECTED (${n})` : 'PUSH SUB-ITEMS FOR SELECTED';
+  const all = document.getElementById('orphanAll');
+  all.checked = ORPHANS.length > 0 && n === ORPHANS.length;
+  all.indeterminate = n > 0 && n < ORPHANS.length;
+}
+function orphanRender() {
+  const body = document.getElementById('orphanBody');
+  if (!ORPHANS.length) {
+    body.innerHTML = `<tr><td colspan="10" style="text-align:center;padding:24px;color:var(--accent-green);font-family:'Share Tech Mono',monospace;">NO ORPHAN LINE ITEMS — EVERY LINE ITEM HAS A SUB-ITEM</td></tr>`;
+    orphanRefreshButtons(); return;
+  }
+  body.innerHTML = ORPHANS.map((o, i) => `<tr>
+      <td><input type="checkbox" data-oid="${o.line_item_id}"></td>
+      <td>${i + 1}</td>
+      <td title="${esc(o.sanction_name)}">${esc(o.code)}</td>
+      <td>${esc(o.under_power)}</td><td>${esc(o.year)}</td>
+      <td>${esc(o.item_name)}</td><td>${esc(o.unit)}</td><td>${o.qty}</td>
+      <td>${money(o.total)}</td><td>${esc(o.depot)}</td></tr>`).join('');
+  orphanRefreshButtons();
+}
+
+async function orphanFind() {
+  const st = document.getElementById('orphanStatus'), pill = document.getElementById('orphanPill');
+  const btn = document.getElementById('btnOrphanFind');
+  btn.disabled = true; st.className = 'status-line'; st.textContent = '⏳ Scanning line items…'; pill.style.display = 'none';
+  try {
+    let rows = [], offset = 0, batch;
+    do {
+      batch = await nxFetch('sanction_line_item?select=*,sanction_header!inner(sanction_id,code,under_power,sanction_year,original_sanction_name),sanction_sub_item(sub_item_id)' +
+        `&order=line_item_id.asc&offset=${offset}&limit=1000`);
+      if (!Array.isArray(batch)) batch = [];
+      rows = rows.concat(batch); offset += 1000;
+    } while (batch.length === 1000);
+    ORPHANS = rows
+      .filter(li => !(li.sanction_sub_item && li.sanction_sub_item.length))
+      .filter(li => !['dropped', 'inactive'].includes(String(li.state || '').toLowerCase()))
+      .map(li => {
+        const qty = li.qty != null ? li.qty : (li.quantity || 0);
+        const total = li.total_value != null ? li.total_value : (li.total_amount || 0);
+        const base = li.base_price != null ? li.base_price : (li.unit_rate != null ? li.unit_rate : (numOf(qty) > 0 ? numOf(total) / numOf(qty) : numOf(total)));
+        const tax = li.tax_and_others != null ? li.tax_and_others : 0;
+        const sh = li.sanction_header || {};
+        return {
+          line_item_id: li.line_item_id, item_name: li.item_name || '', description: li.item_description || li.item_name || '',
+          unit: li.unit || '', qty: numOf(qty), base: numOf(base), tax: numOf(tax),
+          up: li.unit_price != null ? numOf(li.unit_price) : numOf(base) + numOf(tax), total: numOf(total),
+          depot: li.processing_depot || 'SBC', code: sh.code || '', under_power: sh.under_power || '',
+          year: sh.sanction_year || '', sanction_name: sh.original_sanction_name || '',
+        };
+      });
+    orphanRender();
+    st.className = 'status-line ok';
+    st.textContent = `✓ Scanned ${rows.length} line items · ${ORPHANS.length} have no sub-item`;
+    pill.style.display = ''; pill.textContent = `${ORPHANS.length} ORPHAN(S)`;
+  } catch (e) {
+    st.className = 'status-line err'; st.textContent = '✕ ' + e.message;
+    showToast('SCAN FAILED: ' + e.message.slice(0, 60), 'error');
+  }
+  btn.disabled = false;
+}
+
+async function orphanPush() {
+  const ids = new Set(orphanSelectedIds());
+  const picked = ORPHANS.filter(o => ids.has(String(o.line_item_id)));
+  if (!picked.length) return;
+  if (!confirm(`Create ONE sub-item for each of ${picked.length} line item(s)? This writes to the live database.`)) return;
+  const st = document.getElementById('orphanStatus'), btn = document.getElementById('btnOrphanPush');
+  btn.disabled = true;
+  let ok = 0, err = 0; const done = new Set();
+  for (let i = 0; i < picked.length; i += 50) {
+    const chunk = picked.slice(i, i + 50);
+    try {
+      // Re-check right before writing: skip any line item that got a sub-item meanwhile.
+      const have = await nxFetch(`sanction_sub_item?line_item_id=in.(${chunk.map(o => o.line_item_id).join(',')})&select=line_item_id`) || [];
+      const haveSet = new Set(have.map(h => String(h.line_item_id)));
+      const todo = chunk.filter(o => !haveSet.has(String(o.line_item_id)));
+      if (todo.length) {
+        await nxFetch('sanction_sub_item', { method: 'POST', prefer: 'return=minimal', body: todo.map(o => ({
+          line_item_id: o.line_item_id, sub_item_name: o.item_name, item_description: o.description,
+          unit: o.unit, qty: o.qty, base_price: o.base, tax_and_others: o.tax, unit_price: o.up,
+          total_value: o.total, vetted_cost: o.total, sanctioned_cost: o.total,
+          consignee_depot: o.depot, processing_depot: o.depot,
+          status: 'Indent Under Prep', under_power: o.under_power || '', state: 'Active',
+        })) });
+      }
+      chunk.forEach(o => done.add(String(o.line_item_id)));
+      ok += chunk.length;
+    } catch (e) {
+      console.error('[repair] orphan push failed', e); err += chunk.length;
+    }
+    st.className = 'status-line';
+    st.textContent = `⏳ Pushing… ${ok + err}/${picked.length} (${err} errors)`;
+  }
+  ORPHANS = ORPHANS.filter(o => !done.has(String(o.line_item_id)));
+  orphanRender();
+  st.className = err ? 'status-line err' : 'status-line ok';
+  st.textContent = `${err ? '⚠' : '✓'} Sub-items created for ${ok} line item(s) · Failed ${err}. Run ANALYZE above to set their status / stage.`;
+  showToast(`ORPHANS FIXED: ${ok}, ERRORS: ${err}`, err ? 'error' : 'success');
+  document.getElementById('orphanPill').textContent = `${ORPHANS.length} ORPHAN(S)`;
+}
+document.getElementById('btnOrphanFind').addEventListener('click', orphanFind);
+document.getElementById('btnOrphanPush').addEventListener('click', orphanPush);
+document.getElementById('orphanAll').addEventListener('change', e => {
+  document.querySelectorAll('#orphanBody input[data-oid]').forEach(c => { c.checked = e.target.checked; });
+  orphanRefreshButtons();
+});
+document.getElementById('orphanBody').addEventListener('change', e => { if (e.target.dataset.oid) orphanRefreshButtons(); });
+
+if (!gateOk()) document.getElementById('orphanWrap').style.display = 'none';
 window.addEventListener('storage', (e) => { if (e.key && e.key.startsWith('drgsbc_')) { renderSessionBadge(); } });
 </script>
 </body>

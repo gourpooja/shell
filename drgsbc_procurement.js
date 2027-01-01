@@ -1,4 +1,4 @@
-// SHELL-BUILD: 2026-12-30.2
+// SHELL-BUILD: 2027-01-01.1
 // ================================================================
 // drgsbc_procurement.js
 // Logic for the standalone Procurement / Dashboard view
@@ -541,36 +541,6 @@ function exportCSV() {
   showToast('CSV EXPORTED');
 }
 document.getElementById('btnExportCsv').addEventListener('click', exportCSV);
-
-// Same rows and visible columns as the CSV export, as an Excel file.
-// Uses the local core/udm_xlsx.js writer (no internet / CDN needed).
-async function exportXLSX() {
-  const src = searchData.length ? searchData : (filteredData.length ? filteredData : allData);
-  if (!src.length) { showToast('No data to export.', 'error'); return; }
-  try {
-    const { downloadXlsx } = await import('./core/udm_xlsx.js');
-    const cols = allHeaders.filter(h => h !== '_id' && (colSettings[h] || { visible: true }).visible);
-    downloadXlsx(`DRGSBC_Procurement_${new Date().toISOString().slice(0, 10)}.xlsx`, 'Procurement',
-      cols, src.map(r => cols.map(h => r[h] ?? '')));
-    showToast('XLSX EXPORTED');
-  } catch (e) {
-    showToast('XLSX export failed: ' + e.message, 'error');
-  }
-}
-// If an older drgsbc_procurement.html is on the server (no XLSX button), add the button here.
-(function wireXlsx() {
-  let btn = document.getElementById('btnExportXlsx');
-  if (!btn) {
-    const first = document.querySelector('#tableFooter > div');
-    if (!first) return;
-    btn = document.createElement('button');
-    btn.id = 'btnExportXlsx'; btn.type = 'button'; btn.className = 'btn-export';
-    btn.style.cssText = 'padding:3px 9px;font-size:10px;';
-    btn.innerHTML = '&#11015; XLSX';
-    first.insertBefore(btn, first.firstChild);
-  }
-  btn.addEventListener('click', exportXLSX);
-})();
 
 /* ================================================================
    BOOT

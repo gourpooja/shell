@@ -1,4 +1,4 @@
-// SHELL-BUILD: 2026-12-30.2
+// SHELL-BUILD: 2027-01-01.1
 // ================================================================
 // drgsbc_updation.js
 // Logic for the standalone Updation page (drgsbc_updation.html).
@@ -1103,21 +1103,22 @@ async function nsCreateSanction(sanctionData, lineItems) {
 
     if (Array.isArray(liResult) && liResult.length === lineItems.length) {
       // Sub-items from the CSV loader (full detail), else the plain default one.
-      const csvSubs = lineItems.some(l => l._subs)
-        ? liResult.flatMap((liRow, idx) => (lineItems[idx]._subs || []).map(s => ({ ...s, line_item_id: liRow.line_item_id })))
-        : null;
-      const subItems = csvSubs || liResult.map((liRow, idx) => ({
-        line_item_id: liRow.line_item_id,
-        sub_item_name: lineItems[idx].item_name,
-        consignee_depot: lineItems[idx]._consignee_depot || 'SBC',
-        processing_depot: lineItems[idx]._processing_depot || 'SBC',
-        qty: lineItems[idx].qty || 0,
-        vetted_cost: lineItems[idx]._vetted_cost || 0,
-        total_value: lineItems[idx]._vetted_cost || 0,
-        status: 'Indent Under Prep',
-        under_power: sanctionData.under_power || '',
-        state: 'Active',
-      }));
+      // Every line item gets its own sub-item(s): the CSV detail when it has some,
+      // otherwise the plain default one (so no line item is ever left without a sub-item).
+      const subItems = liResult.flatMap((liRow, idx) => lineItems[idx]._subs
+        ? lineItems[idx]._subs.map(s => ({ ...s, line_item_id: liRow.line_item_id }))
+        : [{
+            line_item_id: liRow.line_item_id,
+            sub_item_name: lineItems[idx].item_name,
+            consignee_depot: lineItems[idx]._consignee_depot || 'SBC',
+            processing_depot: lineItems[idx]._processing_depot || 'SBC',
+            qty: lineItems[idx].qty || 0,
+            vetted_cost: lineItems[idx]._vetted_cost || 0,
+            total_value: lineItems[idx]._vetted_cost || 0,
+            status: 'Indent Under Prep',
+            under_power: sanctionData.under_power || '',
+            state: 'Active',
+          }]);
       await nxFetch('sanction_sub_item', { method: 'POST', body: subItems, prefer: 'return=minimal' });
     }
   }
@@ -1879,8 +1880,33 @@ async function esSubmitChanges() {
 
     if (toInsert.length) {
       try {
-        await nxFetch('sanction_line_item', { method: 'POST', body: toInsert, prefer: 'return=representation' });
+        const liRows = await nxFetch('sanction_line_item', { method: 'POST', body: toInsert, prefer: 'return=representation' });
         results.newAdded = toInsert.length;
+        // A line item with no sub-item is invisible to Process / Billing / the views,
+        // so every new line item also gets one sub-item carrying the same details.
+        if (Array.isArray(liRows) && liRows.length === toInsert.length) {
+          try {
+            await nxFetch('sanction_sub_item', {
+              method: 'POST', prefer: 'return=minimal',
+              body: liRows.map((liRow, i) => {
+                const t = toInsert[i];
+                return {
+                  line_item_id: liRow.line_item_id,
+                  sub_item_name: t.item_name, item_description: t.item_description || t.item_name,
+                  unit: t.unit, qty: t.qty,
+                  base_price: t.base_price, tax_and_others: t.tax_and_others, unit_price: t.unit_price,
+                  total_value: t.total_value, vetted_cost: t.total_value, sanctioned_cost: t.total_value,
+                  consignee_depot: t.processing_depot, processing_depot: t.processing_depot,
+                  status: 'Indent Under Prep', under_power: ES.filtered.under_power || '', state: 'Active',
+                };
+              }),
+            });
+          } catch (e) {
+            console.error('Sub-items for new line items failed', e);
+            results.errors += toInsert.length;
+            showToast('Line items saved but their sub-items failed — use Data Repair › orphan line items', 'error');
+          }
+        }
       } catch (e) { console.error('New items insert failed', e); results.errors += toInsert.length; }
     }
 
@@ -5114,6 +5140,7 @@ function pdSwitchSubTab(tab) {
   // same mandatory + toggleable + frozen column set).
   const isSummary = tab === 'summary_sub';
   document.getElementById('pd_get_pdf_btn').style.display      = isSummary ? '' : 'none';
+  document.getElementById('pd_get_xlsx_btn').style.display     = isSummary ? '' : 'none';
   document.getElementById('pd_discard_btn').style.display      = isSummary ? 'none' : '';
   document.getElementById('pd_save_all_btn2').style.display    = isSummary ? 'none' : '';
   document.getElementById('pd_col_settings_btn').style.display = isSummary ? 'none' : '';
@@ -6819,6 +6846,29 @@ document.getElementById('pd_f_subitem').addEventListener('change', (e) => pdSubI
 document.getElementById('pd_fetch_btn').addEventListener('click', pdFetchData);
 document.getElementById('pd_reset_btn').addEventListener('click', pdResetFiltersConfirm);
 document.getElementById('pd_get_pdf_btn').addEventListener('click', pdDownloadSummaryPDF);
+
+// Summary — GET XLSX: the same rows as the on-screen list (current filters),
+// with money / quantity columns as real numbers. Uses the local core/udm_xlsx.js writer.
+async function pdDownloadSummaryXLSX() {
+  const rows = PD.filteredRows || [];
+  if (!rows.length) { showToast('FETCH SUB-ITEMS FIRST', 'error'); return; }
+  try {
+    const { downloadXlsx } = await import('./core/udm_xlsx.js');
+    const num = v => (v === undefined || v === null || v === '' || isNaN(Number(v))) ? '' : Number(v);
+    const headers = ['#', ...SUMM_TABLE_COLUMNS.map(c => c.label)];
+    const body = rows.map((r, i) => [i + 1, ...SUMM_TABLE_COLUMNS.map(c => {
+      let v = r[c.field];
+      if (c.field === 'unit_price' && !v && r.qty && r.vetted_cost) v = Number(r.vetted_cost) / Number(r.qty);
+      if (c.type === 'money' || c.type === 'num') return num(v);
+      return (v === undefined || v === null) ? '' : String(v);
+    })]);
+    downloadXlsx(`DRGSBC_Summary_${new Date().toISOString().slice(0, 10)}.xlsx`, 'Summary', headers, body);
+    showToast('XLSX EXPORTED');
+  } catch (e) {
+    showToast('XLSX export failed: ' + e.message, 'error');
+  }
+}
+document.getElementById('pd_get_xlsx_btn').addEventListener('click', pdDownloadSummaryXLSX);
 document.querySelectorAll('[data-pdtab]').forEach(btn => {
   btn.addEventListener('click', () => pdSwitchSubTab(btn.dataset.pdtab));
 });
