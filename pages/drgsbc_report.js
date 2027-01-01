@@ -36,7 +36,7 @@ const FIELD_GROUPS = [
     { field:'unit',                  label:'Unit',               type:'cat'  },
     { field:'line_qty',              label:'Line Quantity',      type:'num'  },
     { field:'unit_rate',             label:'Unit Rate',          type:'num'  },
-    { field:'line_total',            label:'Line Total',         type:'num'  },
+    { field:'line_total',            label:'Line Total Value',   type:'num'  },
     { field:'department',            label:'Department',         type:'cat'  },
   ]},
   { group: 'SUB ITEM', fields: [
@@ -46,7 +46,7 @@ const FIELD_GROUPS = [
     { field:'processing_depot',      label:'Processing Depot',   type:'cat'  },
     { field:'sub_qty',               label:'Sub Quantity',       type:'num'  },
     { field:'vetted_cost',           label:'Vetted Cost',        type:'num'  },
-    { field:'sub_total',             label:'Sub Total',          type:'num'  },
+    { field:'sub_total',             label:'Total Value (Sub-Item)', type:'num'  },
     { field:'status',                label:'Status',             type:'cat'  },
     { field:'sub_state',             label:'Sub State',          type:'cat'  },
     { field:'sub_remarks',           label:'Sub Remarks',        type:'text' },
@@ -83,15 +83,58 @@ const FIELD_GROUPS = [
     { field:'payment_date',          label:'Payment Date',       type:'date' },
     { field:'bill_description',      label:'Bill Description',   type:'text' },
   ]},
+  { group: 'EXPENSE / ESTIMATE', fields: [
+    { field:'manual_pdc',            label:'Manual PDC',         type:'date' },
+    { field:'py_expense',            label:'PY Expense',         type:'num'  },
+    { field:'cy_expense',            label:'CY Expense',         type:'num'  },
+    { field:'cy_estimate',           label:'CY Estimate',        type:'num'  },
+    { field:'fy_estimate',           label:'FY Estimate',        type:'num'  },
+  ]},
 ];
 
 const FIELD_MAP = {};
 FIELD_GROUPS.forEach(g => g.fields.forEach(f => { FIELD_MAP[f.field] = f; }));
 
-const CAT_FIELDS   = Object.values(FIELD_MAP).filter(f => f.type === 'cat').map(f => f.field);
-const NUM_FIELDS   = Object.values(FIELD_MAP).filter(f => f.type === 'num').map(f => f.field);
-const DATE_FIELDS  = Object.values(FIELD_MAP).filter(f => f.type === 'date').map(f => f.field);
-const ALL_FIELDS   = Object.values(FIELD_MAP);
+let CAT_FIELDS, NUM_FIELDS, DATE_FIELDS, ALL_FIELDS;
+function recomputeFieldLists() {
+  ALL_FIELDS  = Object.values(FIELD_MAP);
+  CAT_FIELDS  = ALL_FIELDS.filter(f => f.type === 'cat').map(f => f.field);
+  NUM_FIELDS  = ALL_FIELDS.filter(f => f.type === 'num').map(f => f.field);
+  DATE_FIELDS = ALL_FIELDS.filter(f => f.type === 'date').map(f => f.field);
+}
+recomputeFieldLists();
+
+// The field list above is fixed, but the view can have more columns (e.g.
+// total_value). Any column the view really returns that is not listed gets
+// added to an "OTHER VIEW COLUMNS" group so nothing is hidden from the library.
+// Listed fields that the view does not return are flagged "not in view".
+let _viewCols = null;
+function discoverViewFields(rows) {
+  if (!rows || !rows.length) return;
+  const keys = Object.keys(rows[0]).filter(k => !k.startsWith('_'));
+  _viewCols = new Set(keys);
+  const extra = keys.filter(k => !FIELD_MAP[k]);
+  if (extra.length) {
+    let grp = FIELD_GROUPS.find(g => g.group === 'OTHER VIEW COLUMNS');
+    if (!grp) { grp = { group: 'OTHER VIEW COLUMNS', fields: [] }; FIELD_GROUPS.push(grp); }
+    extra.forEach(k => {
+      const vals = rows.map(r => r[k]).filter(v => v !== null && v !== undefined && v !== '');
+      const numeric = vals.length && vals.every(v => typeof v === 'number' || (typeof v === 'string' && v.trim() !== '' && !isNaN(Number(v))));
+      const type = /(_date|_on|_pdc|date$)/.test(k) ? 'date'
+                 : (numeric && /(total|value|amount|cost|price|qty|rate|bills|sum|count)/.test(k)) ? 'num'
+                 : numeric && !/(id|number|no)$/.test(k) ? 'num'
+                 : 'text';
+      const def = { field: k, label: k.split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' '), type };
+      grp.fields.push(def); FIELD_MAP[k] = def;
+    });
+    recomputeFieldLists();
+  }
+  buildFieldLibrary();
+  syncFieldLibraryAdded();
+  if (typeof populateGroupByAndSortSelects === 'function') populateGroupByAndSortSelects();
+  const missing = ALL_FIELDS.filter(f => !_viewCols.has(f.field)).map(f => f.field);
+  if (missing.length) console.warn('[Report] fields listed but not returned by ' + VIEW + ':', missing.join(', '));
+}
 
 // ── 2. STATE ─────────────────────────────────────────────────────
 const S = {
@@ -181,6 +224,7 @@ async function init() {
   wireEvents();
   buildFieldLibrary();
   populateGroupByAndSortSelects();
+  nxFetch(`${VIEW}?limit=50`).then(discoverViewFields).catch(e => console.warn('[Report] view probe failed:', e.message));
   await loadSidebar();
 }
 
@@ -469,8 +513,8 @@ function buildFieldLibrary() {
   el.innerHTML = FIELD_GROUPS.map(g => `
     <div class="rp-field-group-head">${g.group}</div>
     ${g.fields.map(f => `
-      <div class="rp-field-item" data-field="${f.field}" title="Click to add · ${f.field}">
-        <span class="rp-field-label">${f.label}</span>
+      <div class="rp-field-item" data-field="${f.field}" title="Click to add · ${f.field}${_viewCols && !_viewCols.has(f.field) ? ' · NOT RETURNED BY THE VIEW (will be blank)' : ''}" ${_viewCols && !_viewCols.has(f.field) ? 'style="opacity:.45;"' : ''}>
+        <span class="rp-field-label">${f.label}${_viewCols && !_viewCols.has(f.field) ? ' ⚠' : ''}</span>
         <span class="rp-type-badge rtb-${f.type}">${f.type.toUpperCase()}</span>
       </div>
     `).join('')}
@@ -852,8 +896,10 @@ function applyFilters(rows) {
 // ── 14. GROUPING & SORT ───────────────────────────────────────────
 function populateGroupByAndSortSelects() {
   const sel = document.getElementById('rpGroupBy');
+  const keep = sel.value;
   sel.innerHTML = '<option value="">— NO GROUPING —</option>' +
     CAT_FIELDS.map(f => `<option value="${f}">${FIELD_MAP[f].label}</option>`).join('');
+  sel.value = keep;
 }
 
 function addAggRule() {
@@ -977,6 +1023,7 @@ async function runReport() {
     // Fetch from the view
     const rows = await nxFetch(`${VIEW}?limit=${FETCH_LIMIT}&order=sanction_id.asc`);
     S.rawData = rows || [];
+    if (!_viewCols) discoverViewFields(S.rawData);
 
     // Pipeline: filter → calc fields → grouping → sort
     let data = applyFilters(S.rawData);

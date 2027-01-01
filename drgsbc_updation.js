@@ -1,4 +1,4 @@
-// SHELL-BUILD: 2027-01-01.1
+// SHELL-BUILD: 2027-01-01.3
 // ================================================================
 // drgsbc_updation.js
 // Logic for the standalone Updation page (drgsbc_updation.html).
@@ -661,6 +661,27 @@ document.getElementById('ns_add_item_btn').addEventListener('click', () => addLi
    ================================================================ */
 const NS_DEPOTS = ['SBC', 'YPR', 'SMVB', 'SGT', 'BAND', 'SBC-HQ'];
 const NS_DEPTS = ['Mechanical', 'Civil', 'Electrical', 'S&T', 'TRD', 'Contingency', 'D&G Charges', 'EnHM', 'Others'];
+
+// Departments whose line items are charges / provisions, not purchases: they start
+// (and normally stay) at status Sanctioned / stage Parked instead of entering the procurement flow.
+const DEPT_PARKED = ['Contingency', 'D&G Charges', 'EnHM', 'Others'];
+async function parkDeptChargeSubs(subRows, deptOfLineItem) {
+  const rows = (Array.isArray(subRows) ? subRows : []).filter(s => DEPT_PARKED.includes(deptOfLineItem(s.line_item_id)));
+  if (!rows.length) return;
+  const tatRow = (_processTatCache || []).find(t => pdNorm(t.status) === 'sanctioned' && pdNorm(t.process_stage) === 'parked');
+  const days = parseFloat(tatRow?.tat_days) || 370;
+  const due = new Date(); due.setDate(due.getDate() + Math.round(days));
+  const dueStr = due.toISOString().slice(0, 10);
+  const now = new Date().toISOString();
+  await nxFetch('process_detail', {
+    method: 'POST', prefer: 'return=minimal',
+    body: rows.map(s => ({
+      sub_item_id: s.sub_item_id, owner_sse: getActiveSession()?.user || '—',
+      process_stage: 'Parked', pending_with: tatRow?.pending_with || 'Div-Planning',
+      process_pdc: dueStr, next_process_due_on: dueStr, created_at: now, updated_at: now,
+    })),
+  });
+}
 const NS_ALLOCS = ['CAP', 'DRF', 'DF1', 'DF2', 'DF3', 'RRSK', 'Deposit', 'EBR', 'Revenue'];
 const NS_ESTS = ['Abstract', 'Detailed', 'Revised', 'M-Modified'];
 const NS_CSV_HEADER_COLS = ['under_power', 'location', 'sanction_detail', 'sanctioned_on', 'sanction_year', 'allocation', 'wid', 'plan_head', 'original_sanction_name'];
@@ -831,7 +852,7 @@ function nsBuildSubs(specs, li, underPower) {
       consignee_depot: s.consignee_depot || li._consignee_depot,
       processing_depot: li._processing_depot,
       unit: li.unit, qty, base_price: base, tax_and_others: tax, unit_price: up, total_value: total,
-      status: 'Indent Under Prep', under_power: underPower || '', state: 'Active',
+      status: 'Sanctioned', under_power: underPower || '', state: 'Active',
     };
   });
 }
@@ -1115,11 +1136,14 @@ async function nsCreateSanction(sanctionData, lineItems) {
             qty: lineItems[idx].qty || 0,
             vetted_cost: lineItems[idx]._vetted_cost || 0,
             total_value: lineItems[idx]._vetted_cost || 0,
-            status: 'Indent Under Prep',
+            status: 'Sanctioned',
             under_power: sanctionData.under_power || '',
             state: 'Active',
           }]);
-      await nxFetch('sanction_sub_item', { method: 'POST', body: subItems, prefer: 'return=minimal' });
+      const subRows = await nxFetch('sanction_sub_item', { method: 'POST', body: subItems, prefer: 'return=representation' });
+      const deptByLi = {}; liResult.forEach((liRow, idx) => { deptByLi[liRow.line_item_id] = lineItems[idx].department; });
+      try { await parkDeptChargeSubs(subRows, id => deptByLi[id]); }
+      catch (e) { console.error('Parked stage for charge items failed', e); showToast('Saved, but could not set Parked stage for charge items', 'error'); }
     }
   }
 
@@ -1886,8 +1910,8 @@ async function esSubmitChanges() {
         // so every new line item also gets one sub-item carrying the same details.
         if (Array.isArray(liRows) && liRows.length === toInsert.length) {
           try {
-            await nxFetch('sanction_sub_item', {
-              method: 'POST', prefer: 'return=minimal',
+            const newSubs = await nxFetch('sanction_sub_item', {
+              method: 'POST', prefer: 'return=representation',
               body: liRows.map((liRow, i) => {
                 const t = toInsert[i];
                 return {
@@ -1897,10 +1921,12 @@ async function esSubmitChanges() {
                   base_price: t.base_price, tax_and_others: t.tax_and_others, unit_price: t.unit_price,
                   total_value: t.total_value, vetted_cost: t.total_value, sanctioned_cost: t.total_value,
                   consignee_depot: t.processing_depot, processing_depot: t.processing_depot,
-                  status: 'Indent Under Prep', under_power: ES.filtered.under_power || '', state: 'Active',
+                  status: 'Sanctioned', under_power: ES.filtered.under_power || '', state: 'Active',
                 };
               }),
             });
+            const deptByLi2 = {}; liRows.forEach((liRow, i) => { deptByLi2[liRow.line_item_id] = toInsert[i].department; });
+            await parkDeptChargeSubs(newSubs, id => deptByLi2[id]);
           } catch (e) {
             console.error('Sub-items for new line items failed', e);
             results.errors += toInsert.length;
@@ -4308,6 +4334,7 @@ function confirmIfDirty(hasDirtyFn, actionFn, label) {
 // fires. All comparisons in this function are now trim + case-
 // insensitive instead of assuming clean data.
 function pdNorm(s) { return String(s == null ? '' : s).trim().toLowerCase(); }
+function pdIsStageOverride(t) { return pdNorm(t && t.trigger_condition) === 'stage_override'; }
 
 function siCalcStatus(subItem, procDetail, billDetail) {
   // Terminal stages always override everything else
@@ -4391,7 +4418,7 @@ function siCalcStatus(subItem, procDetail, billDetail) {
     for (const row of tat) {
       const s = row.status;
       const sKey = pdNorm(s);
-      if (!s || terminals.has(sKey) || seenStatus.has(sKey)) continue;
+      if (!s || terminals.has(sKey) || seenStatus.has(sKey) || pdIsStageOverride(row)) continue;
       seenStatus.add(sKey);
       if (fieldVal(row.trigger_field) && meetsCondition(row)) {
         candidates.push({ status: s, priority: parseInt(row.priority, 10) });
@@ -4401,6 +4428,15 @@ function siCalcStatus(subItem, procDetail, billDetail) {
     if (candidates.length) {
       // Lowest priority number = most advanced status reached
       candidates.sort((a, b) => a.priority - b.priority);
+      // Stage-driven status (process_tat.trigger_condition = 'stage_override'): when the
+      // current stage is such a row, its status wins — but only while the date-derived
+      // status is still the one that shares its trigger_field (e.g. a rejected bill:
+      // CO6 filled, no CO7). Once a later milestone is reached (CO7), it no longer applies.
+      const ov = tat.find(t => pdIsStageOverride(t) && pdNorm(t.process_stage) === ps);
+      if (ov && fieldVal(ov.trigger_field) &&
+          tat.some(t => !pdIsStageOverride(t) && pdNorm(t.trigger_field) === pdNorm(ov.trigger_field) && pdNorm(t.status) === pdNorm(candidates[0].status))) {
+        return ov.status;
+      }
       return candidates[0].status;
     }
     return 'Sanctioned';
@@ -4654,6 +4690,14 @@ function pdBuildStageOptions(currentStatus, selectedStage) {
     .sort((a, b) => (a.priority || 0) - (b.priority || 0))
     .map(t => t.process_stage)
     .filter(Boolean);
+  // A status reached through a stage_override row (e.g. CRN Generated via 'Bills Rejected')
+  // must still offer the stages that share that row's trigger field (Passing Bills ...),
+  // otherwise there would be no way to move back.
+  tat.filter(t => pdIsStageOverride(t) && pdNorm(t.status) === pdNorm(lookupStatus)).forEach(o => {
+    tat.filter(t => !pdIsStageOverride(t) && pdNorm(t.trigger_field) === pdNorm(o.trigger_field))
+       .sort((a, b) => (a.priority || 0) - (b.priority || 0))
+       .forEach(t => { if (t.process_stage && !statusStages.includes(t.process_stage)) statusStages.push(t.process_stage); });
+  });
   const isTerminal = (pdNorm(currentStatus) === 'dropped' || pdNorm(currentStatus) === 'on hold');
   // Terminal statuses use only their own TAT rows:
   //   On Hold  → Resume, On Hold, Dropped  (TAT priorities 76-78)
@@ -5706,7 +5750,10 @@ async function pdRecalcStatusAndStageForSubItem(subItemId) {
       row.status = newStatus;
     }
 
-    if (newStatus && (statusChanged || wasResume)) {
+    // 'Parked' is sticky: a status change (e.g. Sanctioned -> DE Vetted from a date) must not
+    // pull the stage away from Parked. It only changes when someone picks another stage.
+    const keepParked = pdNorm(row.process_stage) === 'parked' && !wasResume;
+    if (newStatus && (statusChanged || wasResume) && !keepParked) {
       const tat = _processTatCache || [];
       const autoStageRow = tat.filter(t => pdNorm(t.status) === pdNorm(newStatus)).sort((a, b) => (a.priority || 0) - (b.priority || 0))[0];
       if (autoStageRow?.process_stage) {
@@ -5866,7 +5913,7 @@ async function pdSaveAll() {
           const payload = {
             sub_item_id: subItemId,
             owner_sse: row?.owner_sse || session?.user || '—',
-            process_stage: row?.process_stage || 'Indent Under Prep',
+            process_stage: row?.process_stage || ((_processTatCache || []).filter(t => pdNorm(t.status) === pdNorm(row?.status || 'Sanctioned') && !pdIsStageOverride(t)).sort((a, b) => (a.priority || 0) - (b.priority || 0))[0]?.process_stage) || 'DE under Prep',
             process_pdc: row?.process_pdc || today,
             next_process_due_on: row?.next_process_due_on || today,
             pending_with: row?.pending_with || '—',

@@ -105,7 +105,7 @@ td{padding:7px 10px;border-bottom:1px solid rgba(26,58,92,0.3);color:var(--text-
     <div class="row" style="font-size:12px;color:var(--text-muted);">
       These line items have no sub-item, so they do not appear in Process, Billing or the dashboard views.
       Tick the ones you want and push ONE sub-item into each, carrying the line item's own name, description,
-      unit, qty, prices and total (vetted / sanctioned cost = total value, consignee depot = processing depot).
+      unit, qty, prices and total (vetted / sanctioned cost = total value, consignee depot = processing depot). Status starts as Sanctioned; Contingency / D&amp;G / EnHM / Others lines also get stage Parked.
       Nothing is changed until you press PUSH. Dropped line items are ignored.
     </div>
     <div class="row">
@@ -153,33 +153,48 @@ function gateOk() {
    siCalcStatus — copied verbatim from drgsbc_updation.js so the
    repair tool computes the SAME answer the live Process tab would.
    ================================================================ */
+const pdNorm = s => String(s == null ? '' : s).trim().toLowerCase();
+const isOverrideRow = t => pdNorm(t && t.trigger_condition) === 'stage_override';
+let _TAT = [];   // set by analyze() before buildPlan runs
 function siCalcStatus(subItem, procDetail, billDetail) {
-  const ps  = procDetail?.process_stage    || '';
-  const co7 = billDetail?.co7_date         || '';
-  const co6 = billDetail?.co6_date         || '';
-  const crn = procDetail?.crn_date         || '';
-  const del = procDetail?.delivery_date    || '';
-  const loa = procDetail?.loa_po_date      || '';
-  const tco = procDetail?.tender_opened_on || '';
-  const tca = procDetail?.tender_called_on || '';
-  const ind = procDetail?.indent_date      || '';
-  const dve = procDetail?.de_vetted_on     || subItem?.de_vetted_on   || '';
-  const dsu = procDetail?.de_submit_date   || subItem?.de_submit_date || '';
-  const san = subItem?.sanctioned_on       || '';
-  if (ps === 'Dropped') return 'Dropped';
-  if (ps === 'On Hold') return 'On Hold';
-  if (co7) return 'Bill Passed';
-  if (co6) return 'Bill Submitted';
-  if (crn) return 'CRN Generated';
-  if (del) return 'Item Delivered';
-  if (loa) return 'PO/LOA Issued';
-  if (tco) return 'Under TC';
-  if (tca) return 'Tender Called';
-  if (ind) return 'Indent Submitted';
-  if (dve) return 'DE Vetted';
-  if (dsu) return 'DE Submitted';
-  if (san) return 'Indent Under Prep';
-  return 'Sanctioned';
+  // Same TAT-driven rules as siCalcStatus() in drgsbc_updation.js (process_tat decides).
+  const ps = pdNorm(procDetail?.process_stage);
+  if (ps === 'dropped') return 'Dropped';
+  if (ps === 'on hold') return 'On Hold';
+  const tat = _TAT;
+  if (ps === 'work completed' || ps === 'process over') {
+    const m = tat.find(t => pdNorm(t.process_stage) === ps && pdNorm(t.status) === ps) || tat.find(t => pdNorm(t.process_stage) === ps);
+    if (m) return m.status;
+  }
+  const flat = {};
+  [procDetail, billDetail, subItem].forEach(o => Object.entries(o || {}).forEach(([k, v]) => { flat[pdNorm(k)] = v; }));
+  const fieldVal = f => flat[pdNorm(f)] || '';
+  const meets = row => {
+    const cond = row.trigger_condition; if (!cond) return true;
+    const i = cond.indexOf(':'); if (i < 0) return true;
+    const type = cond.slice(0, i).trim().toLowerCase(); let rest = cond.slice(i + 1).trim().toLowerCase();
+    let field = row.trigger_field, val = rest;
+    if (rest.includes('|')) { val = rest.slice(0, rest.indexOf('|')).trim(); field = rest.slice(rest.indexOf('|') + 1).trim(); }
+    const fv = String(fieldVal(field) || '').toLowerCase();
+    if (type === 'contains') return fv.includes(val);
+    if (type === 'equals') return fv === val;
+    if (type === 'notempty') return fv.length > 0;
+    if (type === 'empty') return fv.length === 0;
+    return true;
+  };
+  const seen = new Set(), cands = [];
+  for (const row of tat) {
+    const k = pdNorm(row.status);
+    if (!row.status || k === 'on hold' || k === 'dropped' || seen.has(k) || isOverrideRow(row)) continue;
+    seen.add(k);
+    if (fieldVal(row.trigger_field) && meets(row)) cands.push({ status: row.status, priority: parseInt(row.priority, 10) });
+  }
+  if (!cands.length) return 'Sanctioned';
+  cands.sort((a, b) => a.priority - b.priority);
+  const ov = tat.find(t => isOverrideRow(t) && pdNorm(t.process_stage) === ps);
+  if (ov && fieldVal(ov.trigger_field) &&
+      tat.some(t => !isOverrideRow(t) && pdNorm(t.trigger_field) === pdNorm(ov.trigger_field) && pdNorm(t.status) === pdNorm(cands[0].status))) return ov.status;
+  return cands[0].status;
 }
 
 function addDays(dateStr, days) {
@@ -301,13 +316,20 @@ function buildPlan(tat, rawRows, userRoles, onlyBlank) {
       crn_date: p.crn_date || '',
     };
     const billDetail = { co6_date: bd.co6_date, co7_date: bd.co7_date, bill_description: bd.bill_description };
+    _TAT = tat;
     const newStatus = siCalcStatus(subItem, procDetail, billDetail);
     // Preserve an existing process_stage if it's already a terminal
     // manual override (On Hold / Dropped) — siCalcStatus already
     // reads ps from procDetail.process_stage for that, so newStatus
     // will correctly already be 'On Hold'/'Dropped' in that case and
     // deriveStageFromStatus will map it straight back.
-    const newStage = deriveStageFromStatus(tat, newStatus) || p.process_stage || '';
+    // Keep the stage already chosen when it is valid for the new status; only otherwise fall back to the status's first stage.
+    const _validStages = tat.filter(t => pdNorm(t.status) === pdNorm(newStatus)).map(t => pdNorm(t.process_stage));
+    const _siblings = tat.filter(t => isOverrideRow(t) && pdNorm(t.status) === pdNorm(newStatus)).flatMap(o => tat.filter(t => pdNorm(t.trigger_field) === pdNorm(o.trigger_field)).map(t => pdNorm(t.process_stage)));
+    const _universal = ['on hold', 'dropped', 'work completed', 'process over', 'parked'];
+    const newStage = (p.process_stage && [..._validStages, ..._siblings, ..._universal].includes(pdNorm(p.process_stage)))
+      ? p.process_stage
+      : (deriveStageFromStatus(tat, newStatus) || p.process_stage || '');
 
     const scheduleRow = {
       process_stage: newStage,
@@ -520,7 +542,7 @@ async function orphanFind() {
           unit: li.unit || '', qty: numOf(qty), base: numOf(base), tax: numOf(tax),
           up: li.unit_price != null ? numOf(li.unit_price) : numOf(base) + numOf(tax), total: numOf(total),
           depot: li.processing_depot || 'SBC', code: sh.code || '', under_power: sh.under_power || '',
-          year: sh.sanction_year || '', sanction_name: sh.original_sanction_name || '',
+          year: sh.sanction_year || '', sanction_name: sh.original_sanction_name || '', department: li.department || '',
         };
       });
     orphanRender();
@@ -550,13 +572,25 @@ async function orphanPush() {
       const haveSet = new Set(have.map(h => String(h.line_item_id)));
       const todo = chunk.filter(o => !haveSet.has(String(o.line_item_id)));
       if (todo.length) {
-        await nxFetch('sanction_sub_item', { method: 'POST', prefer: 'return=minimal', body: todo.map(o => ({
+        const made = await nxFetch('sanction_sub_item', { method: 'POST', prefer: 'return=representation', body: todo.map(o => ({
           line_item_id: o.line_item_id, sub_item_name: o.item_name, item_description: o.description,
           unit: o.unit, qty: o.qty, base_price: o.base, tax_and_others: o.tax, unit_price: o.up,
           total_value: o.total, vetted_cost: o.total, sanctioned_cost: o.total,
           consignee_depot: o.depot, processing_depot: o.depot,
-          status: 'Indent Under Prep', under_power: o.under_power || '', state: 'Active',
+          status: 'Sanctioned', under_power: o.under_power || '', state: 'Active',
         })) });
+        // Charge / provision lines (Contingency, D&G, EnHM, Others) start at Sanctioned / Parked.
+        const PARK = ['Contingency', 'D&G Charges', 'EnHM', 'Others'];
+        const deptOf = {}; todo.forEach(o => { deptOf[String(o.line_item_id)] = o.department; });
+        const park = (Array.isArray(made) ? made : []).filter(s => PARK.includes(deptOf[String(s.line_item_id)]));
+        if (park.length) {
+          const tr = _TAT.find(t => pdNorm(t.status) === 'sanctioned' && pdNorm(t.process_stage) === 'parked');
+          const d = new Date(); d.setDate(d.getDate() + Math.round(parseFloat(tr?.tat_days) || 370));
+          const ds = d.toISOString().slice(0, 10), now = new Date().toISOString();
+          await nxFetch('process_detail', { method: 'POST', prefer: 'return=minimal', body: park.map(s => ({
+            sub_item_id: s.sub_item_id, owner_sse: getActiveSession()?.user || '—', process_stage: 'Parked',
+            pending_with: tr?.pending_with || 'Div-Planning', process_pdc: ds, next_process_due_on: ds, created_at: now, updated_at: now })) });
+        }
       }
       chunk.forEach(o => done.add(String(o.line_item_id)));
       ok += chunk.length;
@@ -569,7 +603,7 @@ async function orphanPush() {
   ORPHANS = ORPHANS.filter(o => !done.has(String(o.line_item_id)));
   orphanRender();
   st.className = err ? 'status-line err' : 'status-line ok';
-  st.textContent = `${err ? '⚠' : '✓'} Sub-items created for ${ok} line item(s) · Failed ${err}. Run ANALYZE above to set their status / stage.`;
+  st.textContent = `${err ? '⚠' : '✓'} Sub-items created for ${ok} line item(s) · Failed ${err}. Run ANALYZE above only if you want the other statuses re-derived.`;
   showToast(`ORPHANS FIXED: ${ok}, ERRORS: ${err}`, err ? 'error' : 'success');
   document.getElementById('orphanPill').textContent = `${ORPHANS.length} ORPHAN(S)`;
 }
